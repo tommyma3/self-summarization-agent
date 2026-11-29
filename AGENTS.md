@@ -63,7 +63,7 @@ appended summary request
 assistant summary reasoning and <summary>compressed state</summary>
 ```
 
-Preserve the complete raw summary completion in trajectory records and token accounting. Separately extract the first complete `<summary>...</summary>` body after completed thinking and store that body as runtime compressed state.
+Preserve the complete raw summary completion in trajectory records and token accounting. Store the first complete `<summary>...</summary>` body after completed thinking as runtime compressed state. A nonempty untagged summary is also accepted after removing completed analysis and the sampled turn delimiter from its routing view.
 
 Only after the old interval has been finalized may the runtime start the next interval as:
 
@@ -75,13 +75,13 @@ user: <summary>extracted compressed agent history</summary>
 
 The system instructions and original user query remain byte-for-byte stable across every interval. The wrapper distinguishes model-generated compressed history from the original query. Do not retain a raw assistant/tool-event tail beside the summary in the new interval; the summary replaces the preceding agent history and must preserve gathered evidence, conclusions, unresolved work, and next steps without being responsible for reproducing the original query.
 
-A malformed, empty, or over-limit summary is never installed as new state. Its raw failed output stays in the terminated interval and the rollout receives the configured penalty.
+A malformed, empty, or over-limit summary is never installed as new state. Its raw failed output stays in the terminated interval and the rollout uses the task verifier score when available, with zero as the fallback for a format failure.
 
 ## Provider history rewrites
 
 Under exact-token collection every mid-interval generation is verified: the server-rendered prompt of generation k+1 must start with the exact sampled tokens of generation k. The provider's chat template can normalize a malformed assistant turn (for example a think block closed with a misspelled tag such as `</thinking>` instead of `</think>`), which rewrites the interval history instead of appending to it. Training on a continuation of that prompt would condition on tokens the policy never saw. Two runtime consequences:
 
-- An output inside unresolved thinking, with ambiguous syntax, without a supported sampled end-of-turn token, or with an unclosed or wrongly closed end-of-thinking token is treated as malformed: retain the raw completion, penalize, and stop. On the TITO path only the byte-exact `</think>` closes the block; known typos such as `</thinking>` and case/whitespace variants are classified as malformed (with a `format_anomaly` record distinguishing `unclosed_thinking` from `wrongly_closed_thinking`), never repaired or routed. Sampled tokens are never repaired. This applies to every generation kind: tool actions, final answers, forced answers, and summaries. Legacy message-based collection retains its strict unclosed-thinking guard for tool actions.
+- An output inside unresolved thinking, with ambiguous syntax, without a supported sampled end-of-turn token, or with an unclosed or wrongly closed end-of-thinking token is treated as malformed: retain the raw completion, penalize, and stop. On the TITO path only the byte-exact `</think>` closes the block; known typos such as `</thinking>` and case/whitespace variants are classified as malformed (with a `format_anomaly` record distinguishing `unclosed_thinking` from `wrongly_closed_thinking`), never repaired or routed. A recognizable complete tool payload with a noncanonical or missing outer wrapper may be recovered for routing after validating its arguments and sampled turn boundary. Sampled tokens are never repaired. This applies to every generation kind: tool actions, final answers, forced answers, and summaries. Legacy message-based collection retains its strict unclosed-thinking guard for tool actions.
 - If a later backend input differs from the committed token request, fail closed. Runtime integrity checks discard an offending generation and finalize the valid prefix with status `history_rewrite_detected`; backend protocol errors abort collection. There is no fallback to reconstructed prompts.
 
 Already-collected records that fail this verification raise `ProviderHistoryRewriteError` at extraction time and are excluded from trainable samples, so judging never trains on rewritten history.
@@ -95,7 +95,7 @@ The sparse mask recorded at collection is:
 - Trainable: every model-generated assistant token, including reasoning, tool actions, summary reasoning/body, and final-answer reasoning/body.
 - Conditioning only: system instructions, the original query, any wrapped compressed state, tool results, summary requests, and forced-answer controls.
 
-Training may narrow this mask without changing the collected evidence. Under `voluntary_stopping`, the entire cap-forced answer completion is masked from policy loss. For `malformed_tool_call` and `empty_summary`, GRPO masks the entire rollout but retains its group reward; value methods exclude the entire rollout.
+Training may narrow this mask without changing the collected evidence. Under `voluntary_stopping`, the entire cap-forced answer completion is masked from policy loss. For an unrecoverable tool call or a failed summary (including empty and over-limit summaries), only the final malformed generation is masked from policy loss. Earlier eligible generations retain their shared rollout reward. GRPO includes even a first-step failure once in group normalization. Segment critics train on the interval starts and token critics on the sampled positions, including the failing generation.
 
 All intervals from one rollout share the same judged rollout reward. Do not give a rollout more independent reward-normalization weight merely because it compacted more often.
 

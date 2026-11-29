@@ -25,7 +25,7 @@ Policy inference, compaction, exact token evidence, and training masks are owned
      --split eval --output outputs/terminal-smoke/rollouts.jsonl
    ```
 
-   The smoke configuration requests compaction after every completed tool round. A successful summary is required to replace context. A malformed or over-limit summary retains its raw output and terminates with the configured penalty.
+   The smoke configuration requests compaction after every completed tool round. A successful summary is required to replace context. Untagged summary text is accepted after completed thinking. A malformed, empty, or over-limit summary retains its raw output and terminates the attempt.
 
 3. **Run official evaluation.** Start with a task filter; omit it for all 89 tasks:
 
@@ -63,7 +63,7 @@ Policy inference, compaction, exact token evidence, and training masks are owned
 
    Add `--resume` to the same collection command to skip recorded attempts. Dataset, scaffold, control text, tools, runtime settings, tokenizer, checkpoint, and image-profile identity are checked before reuse. Interrupted attempts without a committed row start in a fresh environment; they do not resume a shell from reconstructed history. Recorded infrastructure failures remain distinct outcomes and require a fresh run if you want to retry them.
 
-   Raw verifier reward is retained separately. Success earns training reward 1, and failure or malformed output earns 0. Infrastructure or verifier errors are excluded from trainable samples. Every interval from a valid rollout shares its terminal reward. Benchmark pass rate is reported over valid attempts alongside infrastructure-error counts. Inspect task coverage before comparing scores.
+   Raw verifier reward is retained separately. Verifier success earns 1 and verifier failure earns 0, including attempts that terminate on a format error. A format error with no verifier score earns 0. Infrastructure or verifier errors are excluded from trainable samples. Every interval from a valid rollout shares its terminal reward. Benchmark pass rate is reported over valid attempts alongside infrastructure-error counts. Inspect task coverage before comparing scores.
 
 6. **Use the existing training pipeline.** Specify `benchmark.train_task_paths` with explicit local Harbor task directories. Official benchmark tasks are evaluation-only by default; `benchmark.allow_benchmark_training=true` is an explicit opt-in and those results must be labeled accordingly. The merged collection path runs isolated policy processes, imports stored verifier rewards without a model judge, and builds existing exact-token caches. It starts no BrowseComp retrieval or judge workers. GRPO normalization and value-MC interval anchors remain unchanged. Use the usual training configs with the new benchmark block and compatible rollout/context ceilings.
 

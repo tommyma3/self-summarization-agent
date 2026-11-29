@@ -16,12 +16,59 @@ from self_summarization_agent.prompts import (
 from self_summarization_agent.token_stream import TITO_CONTRACT, token_ids
 
 
+SUMMARY_BODY_REGEX = r"(?:<analysis>[\s\S]*?</analysis>\s*)?(?:<summary>[\s\S]+?</summary>|[^\s<][\s\S]*)"
+
 _NATIVE_CALL = re.compile(
     r"<tool_call>\s*<function=(search|get_document|finish)>\s*(.*?)\s*</function>\s*</tool_call>\s*",
     re.DOTALL,
 )
 _NATIVE_ARGUMENTS = {"search": "query", "get_document": DOCUMENT_ID_ARGUMENT, "finish": "answer"}
 _NESTED_CALL_MARKUP = re.compile(r"</?(?:tool_call>|function[=>]|parameter[=>])")
+
+
+def recover_call_wrapper(body: str) -> str:
+    """Recover missing outer tags around one complete function in the routing view."""
+    stripped = body.strip()
+    if stripped.count("<function=") != 1:
+        return body
+    if stripped.startswith("<function=") and (
+        stripped.endswith("</function>") or stripped.endswith("</tool_call>")
+    ):
+        stripped = "<tool_call>" + stripped
+    if stripped.startswith("<tool_call>") and stripped.endswith("</function>"):
+        return stripped + "</tool_call>"
+    return stripped
+
+
+def unique_json_object(pairs):
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError(f"Duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def recover_json_call(body: str) -> tuple[str, dict[str, Any]] | None:
+    """Read one complete JSON call, optionally enclosed in tool-call markup."""
+    payload = body.strip()
+    if payload.startswith("<tool_call>"):
+        payload = payload.removeprefix("<tool_call>").removesuffix("</tool_call>").strip()
+    if not payload.startswith("{"):
+        return None
+    try:
+        call = json.loads(payload, object_pairs_hook=unique_json_object)
+        if set(call) not in ({"name", "arguments"}, {"tool_name", "arguments"}):
+            return None
+        name = call.get("name", call.get("tool_name"))
+        args = call["arguments"]
+        if isinstance(args, str):
+            args = json.loads(args, object_pairs_hook=unique_json_object)
+        if isinstance(name, str) and isinstance(args, dict):
+            return name, args
+    except ValueError:
+        return None
+    return None
 
 
 def parse_native_completion(text: str, *, require_thinking_close: bool = False,
@@ -35,6 +82,16 @@ def parse_native_completion(text: str, *, require_thinking_close: bool = False,
         body = body.strip()
     elif require_thinking_close or body.startswith("<think>"):
         return None
+    body = recover_call_wrapper(body)
+    recovered = recover_json_call(body)
+    if recovered is not None:
+        name, args = recovered
+        key = _NATIVE_ARGUMENTS.get(name)
+        if key is None or set(args) != {key} or not isinstance(args[key], str):
+            return None
+        return Message(role="assistant", reasoning_content=reasoning, tool_calls=[
+            ToolCall(id=call_id or "call_" + sha256(text.encode()).hexdigest()[:24],
+                     name=name, arguments=args)])
     if "<tool_call>" not in body:
         return Message(role="assistant", content=body, reasoning_content=reasoning)
     call_id = call_id or "call_" + sha256(text.encode()).hexdigest()[:24]

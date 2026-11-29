@@ -1,9 +1,9 @@
-"""Verifier rewards are authoritative; protocol failures keep their penalty."""
+"""Attach verifier outcomes and broadcast one terminal reward per rollout."""
 from copy import deepcopy
 import math
 
 from self_summarization_agent.rewards import (
-    BINARY_REWARD, is_penalized_runtime_status, reward_bounds, trainable_turn_ids_from_records,
+    BINARY_REWARD, MALFORMED_STATUSES, is_penalized_runtime_status, reward_bounds, trainable_turn_ids_from_records,
 )
 from self_summarization_agent.trajectory import extract_trainable_samples
 
@@ -16,17 +16,22 @@ def apply_verifier_reward(row, *, reward_profile=BINARY_REWARD):
     raw_reward = (verifier.get("rewards") or {}).get("reward")
     valid_reward = (isinstance(raw_reward, (int, float)) and not isinstance(raw_reward, bool)
                     and math.isfinite(raw_reward) and raw_reward in (0, 1))
-    penalized = is_penalized_runtime_status(row.get("status"))
-    infra = bool(verifier.get("exception")) or not valid_reward or row.get("status") == "infrastructure_error"
-    if row.get("status") == "overlong":
-        reward, outcome, infra = 0.0, "overlong", False
-    elif penalized and not verifier.get("exception"):
-        reward, outcome = failure_reward, row["status"]
-    elif infra:
-        reward, outcome = None, "infrastructure_error"
-    else:
+    status = row.get("status")
+    infra = bool(verifier.get("exception")) or status == "infrastructure_error"
+    if status == "overlong":
+        reward, outcome, infra = failure_reward, "overlong", False
+    elif infra or (raw_reward is not None and not valid_reward):
+        reward, outcome, infra = None, "infrastructure_error", True
+    elif status in MALFORMED_STATUSES:
+        reward = float(raw_reward) if valid_reward else failure_reward
+        outcome = "correct_answer" if reward else status
+    elif is_penalized_runtime_status(status):
+        reward, outcome = failure_reward, status
+    elif valid_reward:
         reward = float(raw_reward)
-        outcome = "correct_answer" if raw_reward == 1 else "wrong_answer"
+        outcome = "correct_answer" if reward else "wrong_answer"
+    else:
+        reward, outcome, infra = None, "infrastructure_error", True
     row["benchmark_passed"] = valid_reward and raw_reward == 1 and not infra and outcome != "overlong"
     row["training_eligible"] = reward is not None
     row["turn_rewards"] = ({turn_id: reward for turn_id in

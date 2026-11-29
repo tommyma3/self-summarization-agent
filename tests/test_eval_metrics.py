@@ -162,3 +162,11 @@ def test_voluntary_stopping_reports_correctness_and_cap_hits(tmp_path):
     assert record["eval_accuracy"] == 2 / 4
     assert record["eval_compaction_cap_hits"] == 3
     assert record["eval_cap_forced_correct"] == record["eval_voluntary_correct"] == 1
+
+
+def test_passing_verifier_and_malformed_termination_are_counted_independently(tmp_path):
+    path = tmp_path / "judged.jsonl"
+    path.write_text(json.dumps({"status": "empty_summary", "judge": {"outcome": "correct_answer"}}))
+    metrics = write_eval_metrics(judged_rollout_path=path, metrics_path=tmp_path / "metrics.jsonl",
+                                 iteration=0, policy_checkpoint_id="base")
+    assert metrics["eval_correct"] == metrics["eval_empty_summary"] == 1

@@ -485,7 +485,7 @@ def test_all_interval_boundaries_preserve_raw_token_coverage(case):
 
     if case in {"bad", "empty", "overlimit"}:
         summary = {
-            "bad": "</think>bad<|im_end|>",
+            "bad": "</think><summary>unfinished<|im_end|>",
             "empty": "</think><summary></summary><|im_end|>",
             "overlimit": "</think><summary>" + "x" * 101 + "</summary><|im_end|>",
         }[case]
@@ -670,3 +670,19 @@ def test_parallel_token_update_matches_single_gpu(critic):
 def test_value_gpu_ids_reject_invalid_devices(ids):
     with pytest.raises(ValueError, match='gpu_ids'):
         CompactionValueConfig(gpu_ids=ids)
+
+
+def test_failed_first_step_fits_token_critic_and_exports_empty_actor_advantages(critic, tmp_path):
+    s = sample(reward=0., mask=[False, False, True, True, True, True, True])
+    s.trainable_kind = "malformed"
+    s.malformed_completion_length = 5
+    s.completion_mask = s.policy_mask(s.completion_mask, "binary_zero_one")
+    data = [s]
+    values, _ = critic.evaluate(data)
+    assert len(values[0]) == 5
+    frozen = freeze_tokens(tmp_path, data, values, "actor", critic.config, "source", critic.tokenizer_hash)
+    advantages = validate_token_frozen(frozen, tmp_path, data, "actor", critic.config, "source")
+    assert advantages[(s.rollout_id, s.turn_id)].positions == ()
+    before = critic.update_count
+    critic.fit(data)
+    assert critic.update_count > before

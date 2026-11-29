@@ -52,7 +52,7 @@ def saved_collection_profile(path: Path | None) -> str | None:
 
 
 def collection_profile_id(config: Any, checkpoint: Path, *, existing_id: str | None = None) -> str:
-    identity = dict(contract=TITO_CONTRACT, template=load_chat_template(config.model.chat_template_path),
+    identity = dict(contract=TITO_CONTRACT, routing_policy="recover_calls_plain_summary_v1", template=load_chat_template(config.model.chat_template_path),
                     thinking=config.model.enable_thinking, backend=config.rollout.backend,
                     checkpoint=str(checkpoint), tokenizer_files={})
     if getattr(config.rollout, "browsecomp_native_tools", False):

@@ -34,7 +34,10 @@ def tiny(tmp_path):
     path = tmp_path / "base"
     config = GPT2Config(vocab_size=8, n_positions=16, n_embd=8, n_layer=1, n_head=2,
                         resid_pdrop=0., embd_pdrop=0., attn_pdrop=0.)
-    GPT2Model(config).save_pretrained(path)
+    # Microbatch comparisons should start from the same fixture regardless of test order.
+    with torch.random.fork_rng(devices=[]):
+        torch.default_generator.manual_seed(0)
+        GPT2Model(config).save_pretrained(path)
     tokenizer = PreTrainedTokenizerFast(tokenizer_object=Tokenizer(WordLevel(
         {str(i): i for i in range(8)}, unk_token="0")), unk_token="0", pad_token="0", eos_token="1")
     tokenizer.save_pretrained(path)
@@ -347,7 +350,7 @@ def test_runtime_intervals_remain_immutable_during_fixed_update(compactions, mal
     from self_summarization_agent.separate_value import sample_key
     outputs = [SEARCH, SUMMARY] * compactions + [FINISH]
     if malformed:
-        outputs = [SEARCH, "</think>bad summary<|im_end|>"]
+        outputs = [SEARCH, "</think><summary>unfinished<|im_end|>"]
     result = runtime(TokenModel(outputs), context_threshold_tokens=1 if compactions else 15000).run("q", "question")
     for record in result.trajectory_records:
         record["training_cache"] = build_rollout_native_training_cache(record["collection_tokens"])

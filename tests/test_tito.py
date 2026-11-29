@@ -117,7 +117,7 @@ def test_ledger_snapshots_and_duplicate_commit():
         ledger.append_external([7], kind="tool")
 
 
-@pytest.mark.parametrize("summary", [SUMMARY, "</think>bad<|im_end|>"])
+@pytest.mark.parametrize("summary", [SUMMARY, "</think><summary>unfinished<|im_end|>"])
 def test_mixed_control_batch_preserves_individual_trajectories(summary):
     class BatchedModel(TokenModel):
         supports_mixed_control_batches = True
@@ -188,7 +188,7 @@ def test_all_segments_keep_exact_sampled_tokens_and_native_cache(compactions, fi
 
 
 @pytest.mark.parametrize("summary,status", [
-    ("</think>bad<|im_end|>", "malformed_tool_call"),
+    ("</think><summary>unfinished<|im_end|>", "malformed_tool_call"),
     ("</think><summary></summary><|im_end|>", "empty_summary"),
     ("</think><summary>" + "x" * 101 + "</summary><|im_end|>", "summary_length_exceeded"),
 ])
@@ -464,7 +464,7 @@ def native_action(*calls):
 @pytest.mark.parametrize(("summary", "termination"), [
     (None, "final_answer"),
     (SUMMARY, "compaction"),
-    ("</think>invalid summary<|im_end|>", "malformed"),
+    ("</think><summary>unfinished<|im_end|>", "malformed"),
 ])
 def test_multiple_native_calls_complete_one_round_before_the_next_generation(summary, termination):
     action = native_action(
@@ -1127,15 +1127,11 @@ def test_voluntary_stopping_judgment_through_segment_returns(outputs, limit, out
     assert len(grpo) == len(row["trajectory_records"])
     with pytest.raises(ValueError, match="reward profile"):
         samples_from_rollout_rows([row], expected_checkpoint_id="test")
-    if result.status in {"malformed_tool_call", "empty_summary"}:
-        assert all(not any(sample.completion_mask) for sample in grpo)
-        assert not samples and not ordered_rollout_chains([row], samples, profile)
-        return
     validate_samples(samples, reward_profile=profile)
     for sample, actor_sample, record in zip(samples, grpo, row["trajectory_records"], strict=True):
         tokens = record["collection_tokens"]
         expected_mask = tokens["assistant_token_mask"][1:]
-        if record["termination_kind"] == "forced_answer":
+        if record["termination_kind"] in {"forced_answer", "malformed"}:
             length = len(tokens["generations"][-1]["completion_token_ids"])
             expected_mask[-length:] = [False] * length
         assert any(expected_mask)
@@ -1143,7 +1139,10 @@ def test_voluntary_stopping_judgment_through_segment_returns(outputs, limit, out
         assert sample.collection_assistant_token_mask == tokens["assistant_token_mask"]
     binary_row = dict(row, reward_profile="binary_zero_one", turn_rewards=dict.fromkeys(row["turn_rewards"], float(expected > 0)))
     binary = samples_from_rollout_rows([binary_row], expected_checkpoint_id="test")
-    assert all(sample.completion_mask == sample.collection_assistant_token_mask[1:] for sample in binary)
+    for sample, actor_sample in zip(binary, grpo, strict=True):
+        expected_mask = (actor_sample.completion_mask if sample.trainable_kind == "malformed"
+                         else sample.collection_assistant_token_mask[1:])
+        assert sample.completion_mask == expected_mask
     chain, = ordered_rollout_chains([row], samples, profile)
     values = {tuple(item["key"]): 0.5 for item in chain}
     returns = segment_gae([chain], values, 1.0, profile)
@@ -1154,7 +1153,7 @@ def test_voluntary_stopping_judgment_through_segment_returns(outputs, limit, out
 
 
 @pytest.mark.parametrize("threshold,limit,summary", [
-    (15000, None, SUMMARY), (1, 2, SUMMARY), (1, 2, "</think>bad<|im_end|>"),
+    (15000, None, SUMMARY), (1, 2, SUMMARY), (1, 2, "</think><summary>unfinished<|im_end|>"),
     (1, 0, SUMMARY),
 ])
 def test_completion_driven_refills_while_another_generation_is_pending(threshold, limit, summary):
@@ -1246,3 +1245,66 @@ def test_closing_completion_stream_aborts_only_outstanding_work():
     stream.close()
     assert model.cancelled == ["0"]
     assert not model.pending
+
+
+@pytest.mark.parametrize("native", [False, True])
+@pytest.mark.parametrize("compact", [False, True])
+def test_recovered_call_and_plain_summary_preserve_sampled_prefix(native, compact):
+    call = ('</think><tool_call>{"name":"search","arguments":{"query":"q"}}<|im_end|>'
+            if not native else native_call("search", "query", "q").replace("</tool_call>", ""))
+    finish = native_call("finish", "answer", "done") if native else FINISH
+    summary = "</think><analysis>private</analysis>Recovered evidence.<|im_end|>"
+    model = TokenModel([call, summary, finish] if compact else [call, finish], native=native)
+    result = runtime(model, context_threshold_tokens=1 if compact else 15000).run("q", "question")
+    assert result.status == "completed" and result.tool_call_counts["search"] == 1
+    assert len(result.trajectory_records) == model.tokenizer.template_calls == 1 + compact
+    first = result.trajectory_records[0]
+    assert first["completion"].startswith(model.results[0].text)
+    generations = first["collection_tokens"]["generations"]
+    assert generations[0]["completion_token_ids"] == model.results[0].completion_token_ids
+    prefix = generations[0]["full_token_ids"]
+    assert generations[1]["prompt_token_ids"][:len(prefix)] == prefix
+    if native:
+        assistant, tool = first["messages"][2:4]
+        assert assistant["tool_calls"][0]["id"] == tool["tool_call_id"]
+    if compact:
+        assert first["termination_kind"] == "compaction" and first["completion"].endswith(summary)
+        assert result.trajectory_records[1]["messages"][:3] == [
+            *first["messages"][:2], {"role": "user", "content": format_compacted_summary("Recovered evidence.")}]
+
+
+@pytest.mark.parametrize("outputs,threshold", [
+    (["</think>bad action<|im_end|>"], 15000),
+    ([SEARCH, SEARCH, "</think>bad action<|im_end|>"], 15000),
+    ([SEARCH, SUMMARY, SEARCH, "</think><summary></summary><|im_end|>"], 1),
+    ([SEARCH, "</think><summary>" + "x" * 101 + "</summary><|im_end|>"], 1),
+])
+def test_malformed_policy_and_critic_masks_follow_collected_generations(outputs, threshold):
+    from self_summarization_agent.segment_returns import ordered_rollout_chains
+    from self_summarization_agent.token_value import critic_token_positions, validate_token_samples
+    from self_summarization_agent.train_step import samples_from_rollout_rows
+
+    result = runtime(TokenModel(outputs), context_threshold_tokens=threshold).run("q", "question")
+    records = result.trajectory_records
+    for record in records:
+        record["training_cache"] = build_rollout_native_training_cache(record["collection_tokens"])
+    row = dict(trajectory_records=records, turn_records=result.turn_records, status=result.status,
+               query_id="q", rollout_index=0, turn_rewards=result.turn_rewards, policy_checkpoint_id="base")
+    before = deepcopy(row)
+    for value_enabled in (False, True):
+        samples = samples_from_rollout_rows([row], expected_checkpoint_id="base",
+                                           retain_critic_only_states=value_enabled)
+        assert len(samples) == len(records)
+        assert len(ordered_rollout_chains([row], samples)[0]) == len(records)
+        validate_token_samples(samples)
+        for sample, record in zip(samples, records, strict=True):
+            ledger = record["collection_tokens"]
+            expected = ledger["assistant_token_mask"][1:]
+            assert critic_token_positions(sample) == tuple(i for i, keep in enumerate(expected) if keep)
+            if record is records[-1]:
+                start = len(ledger["generations"][-1]["prompt_token_ids"]) - 1
+                expected = expected[:start] + [False] * (len(expected) - start)
+            assert sample.completion_mask == expected
+            assert sample.reference_logprob == (-.25 if any(expected) else 0)
+            assert sample.reward == 0
+    assert row == before

@@ -35,7 +35,7 @@ from self_summarization_agent.trajectory import (
     TRAJECTORY_SCHEMA_VERSION,
 )
 from self_summarization_agent.token_stream import IntervalTokenLedger, TokenRequest
-from self_summarization_agent.token_renderer import UnsupportedTokenBoundary
+from self_summarization_agent.token_renderer import SUMMARY_BODY_REGEX, UnsupportedTokenBoundary, recover_json_call
 
 
 _JSON_DECODER = json.JSONDecoder()
@@ -46,6 +46,10 @@ THINK_CLOSE_TOKEN = "</think>"
 _SUMMARY_BLOCK_RE = re.compile(
     r"<\s*summary\s*>(.*?)<\s*/\s*summary\s*>",
     flags=re.IGNORECASE | re.DOTALL,
+)
+_SUMMARY_PROTOCOL_MARKUP = re.compile(
+    r"<\s*/?\s*(?:summary|analysis|think(?:ing)?|tool_call|function|parameter|search|document|answer)\b|<\|",
+    re.IGNORECASE,
 )
 _ACTION_TAGS = ("search", "document", "answer")
 _ACTION_OPEN_RE = {
@@ -166,6 +170,12 @@ def _parse_tag_tool_call(raw_output: str) -> tuple[dict[str, object], str] | Non
     if sum(counts.values()) != 1:
         return None
 
+    # A sampled end marker can delimit one plain retrieval argument when the
+    # model omitted its closing tag. Only the local routing string is completed.
+    if action_text.endswith("<|im_end|>"):
+        incomplete = re.fullmatch(r"<(search|document)>([^<>\r\n]+)<\|im_end\|>", action_text)
+        if incomplete and incomplete[2].strip():
+            action_text = f"<{incomplete[1]}>{incomplete[2]}</{incomplete[1]}>"
     trimmed = _trim_after_first_action_close(action_text)
     for tag, block_re in _ACTION_BLOCK_RE.items():
         match = block_re.search(trimmed)
@@ -186,7 +196,11 @@ def _parse_json_tool_call(raw_output: str) -> tuple[dict[str, object], str] | No
     extracted = _extract_completed_thinking(raw_output)
     if extracted is None:
         return None
-    for candidate in _iter_json_objects(extracted.remainder):
+    visible = extracted.remainder.removesuffix("<|im_end|>").strip()
+    recovered = recover_json_call(visible)
+    candidates = ([{"tool_name": recovered[0], "arguments": recovered[1]}] if recovered
+                  else _iter_json_objects(extracted.remainder))
+    for candidate in candidates:
         if not isinstance(candidate, dict):
             return None
         tool_name = candidate.get("tool_name")
@@ -229,20 +243,24 @@ def extract_summary_output(raw_output: str) -> SummaryExtraction | None:
     extracted = _extract_completed_thinking(raw_output)
     if extracted is None:
         return None
-    summary_match = _SUMMARY_BLOCK_RE.search(extracted.remainder)
-    if summary_match is None:
-        return None
-    return SummaryExtraction(thinking=extracted.thinking, summary=summary_match.group(1).strip())
+    return extract_structured_summary(Message(role="assistant", content=extracted.remainder,
+                                              reasoning_content=extracted.thinking))
 
 
 def extract_structured_summary(message: Message) -> SummaryExtraction | None:
-    summary_match = _SUMMARY_BLOCK_RE.search(message.content)
-    if summary_match is None:
+    if message.tool_calls:
         return None
-    return SummaryExtraction(
-        thinking=(message.reasoning_content or "").strip(),
-        summary=summary_match.group(1).strip(),
-    )
+    body = message.content.strip().removesuffix("<|im_end|>").strip()
+    body = re.sub(r"<analysis>.*?</analysis>", "", body, flags=re.I | re.S).strip()
+    match = _SUMMARY_BLOCK_RE.search(body)
+    if match:
+        body = match.group(1).strip()
+    else:
+        # Only visible prose can be a fallback. A partial wrapper, role delimiter
+        # or proposed action is still a protocol error on this tools-disabled turn.
+        if not body or _SUMMARY_PROTOCOL_MARKUP.search(body) or recover_json_call(body) is not None:
+            return None
+    return SummaryExtraction(thinking=(message.reasoning_content or "").strip(), summary=body)
 
 
 @dataclass(slots=True)
@@ -424,7 +442,7 @@ class EpisodeRuntime:
                        # Prose-only reasoning in constrained control turns prevents
                        # a wildcard from consuming a closing think tag and tools.
                        response_regex=((r"[^<]*</think>\s*" if self.token_renderer.enable_thinking else "")
-                                       + (r"<summary>[\s\S]+?</summary>" if prompt.generation_kind == "summary"
+                                       + (SUMMARY_BODY_REGEX if prompt.generation_kind == "summary"
                                           else self.scaffold.forced_body_regex) + r"\s*")
                        if self.scaffold is not None and prompt.generation_kind in {"summary", "forced_answer"} else None)
 

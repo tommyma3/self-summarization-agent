@@ -89,7 +89,7 @@ def test_terminal_compaction_preserves_exact_tokens_shell_and_confirmation(compa
 
 
 @pytest.mark.parametrize("summary,status", [
-    ("</think>bad<|im_end|>", "malformed_tool_call"),
+    ("</think><summary>unfinished<|im_end|>", "malformed_tool_call"),
     ("</think><summary></summary><|im_end|>", "empty_summary"),
     ("</think><summary>" + "x" * 101 + "</summary><|im_end|>", "summary_length_exceeded"),
     ("</thinking><summary>good</summary><|im_end|>", "malformed_tool_call"),
@@ -190,6 +190,8 @@ def test_verifier_rewards_shared_across_intervals_and_infrastructure_excluded():
     assert overlong["trainable_sample_count"] == 3
     assert not overlong["benchmark_passed"]
     row["status"] = "malformed_tool_call"
+    assert set(apply_verifier_reward(row)["turn_rewards"].values()) == {1.0}
+    row["benchmark_verifier"]["rewards"] = {}
     assert set(apply_verifier_reward(row)["turn_rewards"].values()) == {0.0}
     row["benchmark_verifier"]["exception"] = {"exception_type": "VerifierTimeout"}
     assert apply_verifier_reward(row)["trainable_sample_count"] == 0
@@ -463,3 +465,14 @@ def test_terminal_intervals_rescore_exact_tokens():
     samples = extract_trainable_samples(row["trajectory_records"], row["turn_rewards"], rollout_id="task:0")
     assert len(samples) == 3
     assert all(sample.has_training_cache for sample in samples)
+
+
+def test_kira_recovers_command_wrapper_with_original_arguments_and_linked_result():
+    recovered = EXECUTE.replace("</tool_call>", "")
+    rt, model, backend = runtime([recovered, COMPLETE, COMPLETE])
+    result = rt.run("task", "instruction")
+    assert result.status == "completed"
+    assert len(backend.calls) == 1
+    first, tool = result.trajectory_records[0]["messages"][2:4]
+    assert first["tool_calls"][0]["id"] == tool["tool_call_id"]
+    assert result.trajectory_records[0]["collection_tokens"]["generations"][0]["completion_token_ids"] == model.results[0].completion_token_ids

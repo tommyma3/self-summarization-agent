@@ -14,12 +14,13 @@ import time
 from self_summarization_agent.checkpoints import checkpoint_id_from_path
 from self_summarization_agent.collection_contract import collection_profile_id, validate_artifact_lineage
 from self_summarization_agent.config import resolved_rollout_sampling_profile, runtime_config_identity, sampling_profile_id
-from self_summarization_agent.rewards import BINARY_REWARD, MASKED_ROLLOUT_STATUSES, correct_answer_reward, read_rollout_reward
+from self_summarization_agent.rewards import BINARY_REWARD, correct_answer_reward, read_rollout_reward
 from self_summarization_agent.separate_value import (
     CRITIC_MANIFEST, CRITIC_STATE, atomic_json, digest, model_files_complete,
     sample_key, source_critic_identity, validate_samples,
 )
 from self_summarization_agent.token_stream import TITO_CONTRACT
+from self_summarization_agent.token_value import critic_token_mask
 from self_summarization_agent.value_model import VALUE_HEAD_FILENAME, VALUE_HEAD_MANIFEST_FILENAME
 
 DATASET = "dataset_manifest.json"
@@ -60,7 +61,7 @@ def initialization_binding(config, actor, *, existing_id=None):
         "version": 1, **({"estimator": "token_mc_value", "state_anchor": "before_each_sampled_token"}
             if config.training.advantage_estimator == "token_mc_value" else {}),
         "actor_path": str(actor), "actor_id": checkpoint_id_from_path(actor),
-        "excluded_rollout_statuses": sorted(MASKED_ROLLOUT_STATUSES),
+        "excluded_rollout_statuses": [],
         "actor_digest": source_critic_identity(actor, resume=False),
         "critic_path": str(Path(config.training.value.model_path).resolve()),
         "critic_digest": source_critic_identity(config.training.value.model_path, resume=False),
@@ -129,7 +130,7 @@ def prepare_dataset(config, actor, path, allowed_queries):
     held_out = set(ordered[:settings.validation_task_count])
     train, validation = [s for s in samples if s.query_id not in held_out], [s for s in samples if s.query_id in held_out]
     if config.training.advantage_estimator == "token_mc_value" and (
-        not any(any(s.completion_mask) for s in train) or not any(any(s.completion_mask) for s in validation)
+        not any(any(critic_token_mask(s)) for s in train) or not any(any(critic_token_mask(s)) for s in validation)
     ):
         raise ValueError("Token pretraining requires eligible tokens in both query splits")
     if not train or not validation:
@@ -302,9 +303,9 @@ def fit_pretraining(config, actor, rollout_path, output, allowed_queries, *, res
     if state is not None:
         _restore_rng(Path(source), critic.device)
     token_mode = config.training.advantage_estimator == "token_mc_value"
-    train_rewards = {s.rollout_id: s.reward for s in train if not token_mode or any(s.completion_mask)}
+    train_rewards = {s.rollout_id: s.reward for s in train if not token_mode or any(critic_token_mask(s))}
     prevalence = sum(train_rewards.values()) / len(train_rewards)
-    validation_rewards = {s.rollout_id: s.reward for s in validation if not token_mode or any(s.completion_mask)}
+    validation_rewards = {s.rollout_id: s.reward for s in validation if not token_mode or any(critic_token_mask(s))}
     constant_brier = sum((prevalence - r) ** 2 for r in validation_rewards.values()) / len(validation_rewards)
 
     def evaluate(epoch, train_metrics=None):

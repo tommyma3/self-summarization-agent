@@ -192,13 +192,14 @@ def test_frozen_artifact_rejects_stale_source_and_modified_recurrence(tiny):
 
 
 @pytest.mark.parametrize("compactions,malformed", [(0, False), (1, False), (2, False), (1, True), (2, True)])
-def test_gae_fit_preserves_runtime_tokens(tiny, compactions, malformed):
+@pytest.mark.parametrize("timing", ["pre_fit", "pre_final_epoch"])
+def test_gae_fit_preserves_runtime_tokens(tiny, compactions, malformed, timing):
     from test_tito import TokenModel, runtime, SEARCH, SUMMARY, FINISH
     from self_summarization_agent.trajectory import build_rollout_native_training_cache, extract_training_samples
     from transformers import GPT2Config, GPT2Model
     outputs = [SEARCH, SUMMARY] * compactions + [FINISH]
     if malformed:
-        outputs = [SEARCH, SUMMARY] * (compactions - 1) + [SEARCH, "</think>bad summary<|im_end|>"]
+        outputs = [SEARCH, SUMMARY] * (compactions - 1) + [SEARCH, "</think><summary>unfinished<|im_end|>"]
     result = runtime(TokenModel(outputs), context_threshold_tokens=1 if compactions else 15000).run("q", "question")
     records = result.trajectory_records
     for record in records:
@@ -211,28 +212,37 @@ def test_gae_fit_preserves_runtime_tokens(tiny, compactions, malformed):
     prefixes = [s.input_ids[:s.state_prefix_length] for s in data]
     GPT2Model(GPT2Config(vocab_size=512, n_positions=max(map(len, prefixes)) + 1,
         n_embd=8, n_layer=1, n_head=2, resid_pdrop=0., embd_pdrop=0., attn_pdrop=0.)).save_pretrained(path)
-    cfg = replace(cfg, num_bins=51, baseline_timing="pre_fit", fitting_epochs=1)
+    cfg = replace(cfg, num_bins=51, baseline_timing=timing, fitting_epochs=2)
     critic = SeparateValueTrainer(path, path, cfg, dtype="float32", device="cpu", activation_checkpointing=False,
                                   advantage_estimator="compaction_gae_value")
-    old, _ = critic.evaluate(data)
-    targets = segment_gae(ordered_rollout_chains(rows, data), dict(zip(map(sample_key, data), old)), 0.95)
-    critic.fit(data, scalar_targets={k: v["target"] for k, v in targets.items()})
+    chains = ordered_rollout_chains(rows, data)
+    if timing == "pre_final_epoch":
+        _, _, baseline = critic.fit_with_epoch_baselines(data, chains)
+    else:
+        baseline, _ = critic.evaluate(data)
+    targets = segment_gae(chains, dict(zip(map(sample_key, data), baseline)), cfg.gae_lambda)
+    if timing == "pre_fit":
+        critic.fit(data, scalar_targets={k: v["target"] for k, v in targets.items()})
     assert (rows, data) == before
     assert len(targets) == (compactions if malformed else compactions + 1)
     if malformed:
         assert targets[sample_key(data[-1])]["target"] == 0
 
 
-@pytest.mark.parametrize("failure,estimator,bins", [
-    (failure, "compaction_gae_value", 51)
+@pytest.mark.parametrize("failure,estimator,bins,timing,epochs", [
+    (failure, "compaction_gae_value", 51, "pre_fit", 2)
     for failure in [None, "freeze", "fit", "critic_save", "actor_update", "actor_save"]
-] + [(None, "compaction_gae_value", 2), (None, "compaction_mc_value", 2)])
-def test_two_iterations_use_prefit_values_and_retry_immutable_targets(tiny, tmp_path, monkeypatch,
-                                                                    failure, estimator, bins):
+] + [(None, "compaction_gae_value", 2, "pre_fit", 2), (None, "compaction_mc_value", 2, "pre_fit", 2),
+     (None, "compaction_gae_value", 51, "pre_final_epoch", 1),
+     ("actor_update", "compaction_gae_value", 51, "pre_final_epoch", 2),
+     (None, "compaction_gae_value", 51, "pre_final_epoch", 3),
+     (None, "compaction_mc_value", 2, "pre_final_epoch", 2)])
+def test_two_iterations_freeze_actor_baseline_and_resume_critic(tiny, tmp_path, monkeypatch,
+                                                               failure, estimator, bins, timing, epochs):
     from self_summarization_agent import train_step, critic_step, separate_value_trainer as value_module
     from self_summarization_agent.verl_ray_trainer import VerlRayPolicyTrainer
     path, _, value = tiny
-    value = replace(value, baseline_timing="pre_fit", num_bins=bins, evalset_interval=0)
+    value = replace(value, baseline_timing=timing, num_bins=bins, fitting_epochs=epochs, evalset_interval=0)
     cfg = load_train_config("configs/train/compact_separate_gae_ppo.yaml")
     cfg.model = ModelConfig(model_path=str(path), dtype="float32")
     cfg.training = TrainingConfig(advantage_estimator=estimator, value=value,
@@ -297,10 +307,22 @@ def test_two_iterations_use_prefit_values_and_retry_immutable_targets(tiny, tmp_
         source = path if iteration == 1 else path / CRITIC_DIR
         probe = original(source, path, value, dtype="float32", device="cpu", activation_checkpointing=False,
                          resume=iteration > 1, advantage_estimator=estimator)
-        expected_values, _ = probe.evaluate(data)
+        initial_values, _ = probe.evaluate(data)
+        expected_values = initial_values
         identity = source_critic_identity(source, resume=iteration > 1)
-        expected = segment_gae(chains, dict(zip(map(sample_key, data), expected_values)),
-                               value.gae_lambda if estimator == "compaction_gae_value" else 1.0)
+        lam = value.gae_lambda if estimator == "compaction_gae_value" else 1.0
+        expected = segment_gae(chains, dict(zip(map(sample_key, data), expected_values)), lam)
+        if timing == "pre_final_epoch":
+            # Independently fit one pass at a time. The fixture has one full
+            # rollout minibatch per pass, so it also tests the saved final critic.
+            probe.config = replace(value, fitting_epochs=1)
+            for _ in range(epochs):
+                expected_values, _ = probe.evaluate(data)
+                expected = segment_gae(chains, dict(zip(map(sample_key, data), expected_values)), lam)
+                fitted, _ = probe.fit(data, scalar_targets={k: row["target"] for k, row in expected.items()})
+            assert expected_values != pytest.approx(fitted)
+            if epochs > 1:
+                assert expected_values != pytest.approx(initial_values)
         expected_actor = {key: row["advantage"] for key, row in expected.items()}
         rollouts.write_text("".join(json.dumps(row) + "\n" for row in rows))
         output = tmp_path / f"iteration-{iteration:05d}"
@@ -318,11 +340,16 @@ def test_two_iterations_use_prefit_values_and_retry_immutable_targets(tiny, tmp_
             estimator=estimator, chains=chains if estimator == "compaction_gae_value" else [],
             source_identity=identity)
         assert actual == pytest.approx(expected_actor)
-        assert metrics["value/total_optimizer_steps"] == iteration * 2
+        assert metrics["value/total_optimizer_steps"] == iteration * epochs
+        if timing == "pre_final_epoch":
+            saved = original(output / CRITIC_DIR, output, value, device="cpu", dtype="float32",
+                             activation_checkpointing=False, resume=True, advantage_estimator=estimator)
+            assert saved.evaluate(data)[0] == pytest.approx(fitted, abs=2e-6)
         assert json.loads((output / FROZEN_TARGETS).read_text())["rows"][1]["value"] == pytest.approx(expected_values[1])
         path = output
     # A retry reuses the frozen prediction pass, even after a completed fit/save.
-    assert len(evaluated) == 2
+    if timing == "pre_fit":
+        assert len(evaluated) == 2
     assert (rows, data) == before
     with pytest.raises(ValueError, match="method/support"):
         original(path / CRITIC_DIR, path, replace(value, num_bins=2 if bins == 51 else 51),

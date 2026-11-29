@@ -17,7 +17,7 @@ from self_summarization_agent.chat_template import configure_tokenizer_chat_temp
 from self_summarization_agent.models import Message, ToolCall
 from self_summarization_agent.prompts import ConversationPrompt, serialize_messages
 from self_summarization_agent.token_stream import FULL_VOCAB_LOGPROBS, GRAMMAR_MASKED_LOGPROBS, TokenRequest
-from self_summarization_agent.token_renderer import QwenAgentTokenRenderer, parse_native_completion
+from self_summarization_agent.token_renderer import SUMMARY_BODY_REGEX, QwenAgentTokenRenderer, parse_native_completion
 
 
 class TextGenerator(Protocol):
@@ -50,7 +50,7 @@ def _native_routing_message(raw: str, prompt_ids: list[int], completion_ids: lis
 
 
 def _native_control_body_regex(kind: str) -> str:
-    body = (r"<summary>[\s\S]+?</summary>" if kind == "summary" else
+    body = (SUMMARY_BODY_REGEX if kind == "summary" else
             r"<tool_call>\s*<function=finish>\s*<parameter=answer>[\s\S]+?</parameter>\s*</function>\s*</tool_call>")
     return body + r"\s*"
 

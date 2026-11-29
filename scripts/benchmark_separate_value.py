@@ -81,16 +81,22 @@ def main():
             trainer.synchronize()
             loaded = time.monotonic()
             trainer.detailed_diagnostics = name == "baseline" and not compare_devices
-            fit_kwargs = {}
+            chains = []
             if config.training.advantage_estimator == "compaction_gae_value":
                 from self_summarization_agent.segment_returns import ordered_rollout_chains, segment_gae
                 from self_summarization_agent.separate_value import sample_key
-                values, _ = trainer.evaluate(samples)
-                returns = segment_gae(ordered_rollout_chains(rows, samples, settings.reward_profile),
-                    dict(zip(map(sample_key, samples), values)), settings.gae_lambda, settings.reward_profile)
-                fit_kwargs["scalar_targets"] = {key: row["target"] for key, row in returns.items()}
-            predictions, metrics = trainer.fit(samples, max_sequence_length=config.training.max_sequence_length,
-                                                **fit_kwargs)
+                chains = ordered_rollout_chains(rows, samples, settings.reward_profile)
+            limit = config.training.max_sequence_length
+            if settings.baseline_timing == "pre_final_epoch":
+                predictions, metrics, _ = trainer.fit_with_epoch_baselines(samples, chains, max_sequence_length=limit)
+            else:
+                targets = None
+                if chains:
+                    values, _ = trainer.evaluate(samples)
+                    returns = segment_gae(chains, dict(zip(map(sample_key, samples), values)),
+                                          settings.gae_lambda, settings.reward_profile)
+                    targets = {key: row["target"] for key, row in returns.items()}
+                predictions, metrics = trainer.fit(samples, max_sequence_length=limit, scalar_targets=targets)
             trainer.synchronize()
             run = {"variant": name, "repeat": repeat, "load_seconds": loaded - started,
                    "total_seconds": time.monotonic() - started, "metrics": metrics}

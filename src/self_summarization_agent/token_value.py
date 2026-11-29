@@ -13,6 +13,16 @@ from .trajectory import (
 )
 
 
+def critic_token_mask(sample):
+    if getattr(sample, "malformed_completion_length", None) is not None:
+        return sample.collection_assistant_token_mask[1:]
+    return sample.completion_mask
+
+
+def critic_token_positions(sample):
+    return tuple(i for i, enabled in enumerate(critic_token_mask(sample)) if enabled)
+
+
 def token_positions(sample):
     return tuple(i for i, enabled in enumerate(sample.completion_mask) if enabled)
 
@@ -31,16 +41,14 @@ def validate_token_samples(samples, max_sequence_length=None, *, require_referen
             and s.reference_logprobs_mode != FULL_VOCAB_LOGPROBS
         ):
             raise ValueError("Token MC requires raw rollout log probabilities")
+        positions = critic_token_positions(s)
         if (
             len(s.collection_assistant_token_mask) != len(s.collection_full_token_ids)
             or s.collection_assistant_token_mask[0]
             or any(type(m) is not bool for m in s.collection_assistant_token_mask)
             or any(type(t) is not int or t < 0 for t in s.collection_full_token_ids)
             or isinstance(s.reward, bool)
-            or (
-                token_positions(s)
-                and token_positions(s)[0] != s.state_prefix_length - 1
-            )
+            or (positions and positions[0] != s.state_prefix_length - 1)
             or s.input_ids[1:] != s.labels[:-1]
         ):
             raise ValueError("Invalid exact token ledger alignment or mask")
@@ -91,7 +99,7 @@ def advantage_mean(advantages):
 
 
 def token_weights(samples):
-    lengths = [sum(s.completion_mask) for s in samples]
+    lengths = [sum(critic_token_mask(s)) for s in samples]
     counts = Counter(s.rollout_id for s, n in zip(samples, lengths) if n)
     return [
         [1 / (len(counts) * counts[s.rollout_id] * n)] * n if n else []
@@ -192,7 +200,7 @@ def token_diagnostics(
                 if span["sampled"]
             ]
             selected = {}
-            for offset, position in enumerate(token_positions(sample)):
+            for offset, position in enumerate(critic_token_positions(sample)):
                 matching = [
                     span
                     for span in spans
@@ -221,7 +229,7 @@ def token_diagnostics(
                 selected.setdefault(kind, []).append(offset)
             for kind, offsets in selected.items():
                 mask = [False] * len(sample.completion_mask)
-                positions = token_positions(sample)
+                positions = critic_token_positions(sample)
                 for offset in offsets:
                     mask[positions[offset]] = True
                 proxy = SimpleNamespace(

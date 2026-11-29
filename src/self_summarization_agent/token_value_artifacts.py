@@ -26,6 +26,7 @@ from .separate_value import (
 )
 from .token_value import (
     TokenAdvantages,
+    critic_token_positions,
     token_diagnostics,
     token_positions,
     validate_token_advantages,
@@ -55,12 +56,14 @@ def token_provenance(samples):
 
 
 def token_fingerprint(samples):
-    return digest(
-        dict(
-            evidence=sample_fingerprint(samples),
-            logprob_provenance=token_provenance(samples),
-        )
-    )
+    evidence = dict(evidence=sample_fingerprint(samples), logprob_provenance=token_provenance(samples))
+    critic_only = [
+        (sample_key(s), s.malformed_completion_length) for s in samples
+        if s.malformed_completion_length is not None
+    ]
+    if critic_only:
+        evidence["malformed_completion_lengths"] = critic_only
+    return digest(evidence)
 
 
 def freeze_tokens(
@@ -75,8 +78,13 @@ def freeze_tokens(
     rows = []
     for s, vs in zip(samples, values):
         ps = token_positions(s)
-        if len(ps) != len(vs):
+        critic_positions = critic_token_positions(s)
+        if len(critic_positions) != len(vs):
             raise ValueError("Token baseline position coverage mismatch")
+        if ps != critic_positions:
+            # Freeze actor advantages only where PPO will consume them.
+            vs = [v for position, v in zip(critic_positions, vs, strict=True)
+                  if s.completion_mask[position]]
         rows.append(
             dict(
                 key=list(sample_key(s)),

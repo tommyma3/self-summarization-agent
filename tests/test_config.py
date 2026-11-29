@@ -41,12 +41,14 @@ def test_voluntary_stopping_presets_match_force_answer_controls(method: str) -> 
         "rollout.completion_driven": True,
         "rollout.cache_gpu_ids": [0, 1, 2, 3],
     }
+    name = f"qwen-bcplus-native-{method.replace('_', '-')}-voluntary-stopping"
     if method == "segment_gae":
-        overrides["training.value.gpu_ids"] = [0, 1, 2, 3]
+        name += "-pre-final-epoch"
+        overrides.update({"training.value.gpu_ids": [0, 1, 2, 3],
+                          "training.value.baseline_timing": "pre_final_epoch", "training.value.fitting_epochs": 2})
     control = load_train_config(f"configs/train/native_{method}_force_answer.yaml", overrides)
     preset = load_train_config(f"configs/train/native_{method}_voluntary_stopping.yaml")
-    name = f"qwen-bcplus-native-{method.replace('_', '-')}-voluntary-stopping"
-    assert preset == replace(control, experiment=replace(control.experiment, name=name))
+    assert preset == replace(control, experiment=replace(control.experiment, name=f"{name}-format-recovery"))
 
 
 def test_compaction_mc_value_config_is_opt_in_and_validated(tmp_path: Path) -> None:

@@ -56,7 +56,7 @@ def evaluate_on_eval_collection(critic, rollouts_path, checkpoint_name):
     profile = getattr(getattr(critic, "config", None), "reward_profile", BINARY_REWARD)
     for row in rows:
         validate_reward_profile(row, profile)
-        if skip_rollout_samples(row, for_value=True):
+        if skip_rollout_samples(row):
             continue
         records = []
         rewards = dict(row["turn_rewards"])
@@ -71,13 +71,15 @@ def evaluate_on_eval_collection(critic, rollouts_path, checkpoint_name):
                 rewards.pop(turn_id, None)
                 continue
             records.append({**record, "training_cache": None})
-        eval_samples.extend(extract_trainable_samples(
+        row_samples = extract_trainable_samples(
             records, rewards, rollout_id=f"{row['query_id']}:{row['rollout_index']}", reward_profile=profile,
-        ))
-    for sample in eval_samples:
-        sample.input_ids = sample.collection_full_token_ids[:-1]
-        sample.labels = sample.collection_full_token_ids[1:]
-        sample.completion_mask = sample.policy_mask(sample.collection_assistant_token_mask[1:], profile)
+        )
+        for sample in row_samples:
+            sample.input_ids = sample.collection_full_token_ids[:-1]
+            sample.labels = sample.collection_full_token_ids[1:]
+            sample.mark_malformed_completion(row["trajectory_records"][-1], row.get("status"))
+            sample.completion_mask = sample.policy_mask(sample.collection_assistant_token_mask[1:], profile)
+        eval_samples.extend(row_samples)
     if not eval_samples:
         return {f"{EVALSET_PREFIX}_skipped": "no_eval_states",
                 f"{EVALSET_PREFIX}/native_cache_fail_count": native_cache_fail_count, **tags}
@@ -131,10 +133,22 @@ def run(config, checkpoint, rollouts, output, output_id, progress=None):
         return run_token_critic(config, checkpoint, output, output_id, samples, source, resume, critic, rollouts, phases)
     frozen = None
     prefit_metrics = {}
-    if config.training.value.baseline_timing == "pre_fit":
-        from self_summarization_agent.value_diagnostics import value_diagnostics
+    timing = config.training.value.baseline_timing
+    if timing in {"pre_fit", "pre_final_epoch"}:
         source_identity = source_critic_identity(source, resume=resume)
         frozen_path = output / FROZEN_TARGETS
+    if timing == "pre_final_epoch":
+        # A retry refits from the committed source. Capture that attempt's
+        # intermediate predictions together with its newly fitted critic.
+        values, metrics, baseline = critic.fit_with_epoch_baselines(
+            samples, chains, max_sequence_length=config.training.max_sequence_length)
+        started = time.monotonic()
+        frozen = frozen_target_artifact(samples, baseline, checkpoint.name, config.training.value,
+                                        estimator, chains, source_identity)
+        atomic_json(frozen_path, frozen)
+        phases["value/frozen_target_seconds"] = time.monotonic() - started
+    elif timing == "pre_fit":
+        from self_summarization_agent.value_diagnostics import value_diagnostics
         started = time.monotonic()
         if frozen_path.exists():
             frozen = json.loads(frozen_path.read_text())
@@ -150,14 +164,15 @@ def run(config, checkpoint, rollouts, output, output_id, progress=None):
                                             estimator, chains, source_identity)
             atomic_json(frozen_path, frozen)
         phases["value/frozen_target_seconds"] = time.monotonic() - started
-        critic.frozen_digest = frozen["digest"]
-        critic.source_critic_identity = source_identity
         targets = {tuple(row["key"]): row["target"] for row in frozen["rows"]}
         values, metrics = critic.fit(samples, max_sequence_length=config.training.max_sequence_length,
                                      scalar_targets=targets)
         metrics.update(prefit_metrics)
     else:
         values, metrics = critic.fit(samples, max_sequence_length=config.training.max_sequence_length)
+    if frozen is not None:
+        critic.frozen_digest = frozen["digest"]
+        critic.source_critic_identity = source_identity
     _write_training_progress(progress, "critic_save")
     started = time.monotonic()
     identity = critic.save(output / CRITIC_DIR, output_id)

@@ -235,10 +235,7 @@ proof of an enforced disk quota. Resource measurements are reported unavailable,
 not fabricated as zeros. Real-task verifier scripts must be audited and pinned;
 the fixture Python checker protocol is not a universal SWE test converter.
 
-SWE uses `binary_zero_one`: correct eligible output gets `1`; ordinary failures
-and malformed/empty/oversized summaries get `0`; infrastructure failures get no
-training reward. Runtime penalties take precedence over a passing patch unless
-verification itself failed. History rewrites and broken/missing interval chains
+SWE uses `binary_zero_one`. An eligible verifier pass earns `1` and a verifier failure earns `0`, including runs that end on a malformed call or a failed summary. A format failure with no score earns `0`. Infrastructure and verifier errors are excluded. History rewrites and broken/missing interval chains
 exclude the whole rollout. All K attempts must be eligible before a task group
 is selected. Raw attempts remain intact; selection metadata and sidecar reports
 explain exclusions. Empty selected batches fail before writing a checkpoint.

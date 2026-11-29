@@ -66,7 +66,7 @@ def make_batch(tmp_path, *, task_count=4, samples_per_task=4):
             compactions = i % 3
             outputs = [SEARCH, SUMMARY] * compactions + [FINISH]
             if i == 3 and index == 1:
-                outputs, compactions = [SEARCH, "</think>bad summary<|im_end|>"], 1
+                outputs, compactions = [SEARCH, "</think><summary>unfinished<|im_end|>"], 1
             result = runtime(CompactModel(outputs, vocab), context_threshold_tokens=1 if compactions else 15000).run(query_id, query)
             reward = 1. if index == 0 else 0.
             for record in result.trajectory_records:

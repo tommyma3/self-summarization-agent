@@ -764,10 +764,10 @@ def test_extract_summary_output_rejects_wrapped_summary_without_completed_thinki
     assert extracted is None
 
 
-def test_extract_summary_output_rejects_unwrapped_output() -> None:
+def test_extract_summary_output_accepts_unwrapped_output() -> None:
     extracted = extract_summary_output("<think>done</think>\nSummary without wrappers.")
 
-    assert extracted is None
+    assert extracted.summary == "Summary without wrappers."
 
 
 def test_runtime_records_raw_tool_call_completion_when_model_outputs_thinking() -> None:
@@ -1369,3 +1369,9 @@ def test_cli_entrypoint_prints_smoke_record_json() -> None:
     assert record["status"] == "completed"
     assert record["retrieved_docids"] == ["smoke-doc"]
     assert record["result"] == [{"type": "output_text", "output": "smoke answer"}]
+
+
+def test_unclosed_retrieval_tag_requires_one_argument_and_sampled_end():
+    assert parse_model_tool_call("</think><search>one query<|im_end|>")[0]["arguments"] == {"query": "one query"}
+    assert parse_model_tool_call("</think><search>one query") is None
+    assert parse_model_tool_call("</think><search>one<document>two<|im_end|>") is None

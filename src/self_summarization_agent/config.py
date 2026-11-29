@@ -370,8 +370,8 @@ class CompactionValueConfig:
         reward_bounds(self.reward_profile)
         if isinstance(self.num_bins, bool) or not isinstance(self.num_bins, int) or self.num_bins < 2:
             raise ValueError("training.value.num_bins must be an integer >= 2")
-        if self.baseline_timing not in {"pre_fit", "post_fit"}:
-            raise ValueError("training.value.baseline_timing must be pre_fit or post_fit")
+        if self.baseline_timing not in {"pre_fit", "pre_final_epoch", "post_fit"}:
+            raise ValueError("training.value.baseline_timing must be pre_fit, pre_final_epoch or post_fit")
         if (isinstance(self.gae_lambda, bool) or not isinstance(self.gae_lambda, (float, int))
                 or not math.isfinite(self.gae_lambda) or not 0 <= self.gae_lambda <= 1):
             raise ValueError("training.value.gae_lambda must be finite and in [0, 1]")
@@ -532,9 +532,9 @@ class TrainingConfig:
         ):
             raise ValueError("Token MC requires a separate two-bin pre_fit critic")
         if self.advantage_estimator == "compaction_gae_value" and (
-            not self.value.separate or self.value.baseline_timing != "pre_fit"
+            not self.value.separate or self.value.baseline_timing not in {"pre_fit", "pre_final_epoch"}
         ):
-            raise ValueError("Segment GAE requires a separate critic with pre_fit baseline timing")
+            raise ValueError("Segment GAE requires a separate critic with pre_fit or pre_final_epoch baseline timing")
 
 
 @dataclass(slots=True)

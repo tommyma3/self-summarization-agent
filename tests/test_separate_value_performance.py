@@ -174,7 +174,7 @@ def test_optimized_fit_preserves_runtime_intervals(tiny, tmp_path, compactions, 
     from transformers import GPT2Config, GPT2Model
     outputs = [SEARCH, SUMMARY] * compactions + [FINISH]
     if malformed:
-        outputs = [SEARCH, "</think>bad summary<|im_end|>"]
+        outputs = [SEARCH, "</think><summary>unfinished<|im_end|>"]
     result = runtime(TokenModel(outputs), context_threshold_tokens=1 if compactions else 15000).run("q", "question")
     for record in result.trajectory_records:
         record["training_cache"] = build_rollout_native_training_cache(record["collection_tokens"])

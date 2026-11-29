@@ -168,7 +168,7 @@ def load_advantages(path, samples, behavior_id, value_config, *, estimator="comp
 def frozen_target_artifact(samples, values, behavior_id, config, estimator, chains, source_identity):
     from self_summarization_agent.segment_returns import segment_gae
     if len(values) != len(samples):
-        raise ValueError("Pre-fit values do not align with samples")
+        raise ValueError("Baseline values do not align with samples")
     old = {sample_key(s): float(v) for s, v in zip(samples, values)}
     if estimator == "compaction_gae_value":
         computed = segment_gae(chains, old, config.gae_lambda, config.reward_profile)
@@ -254,7 +254,7 @@ def separate_checkpoint_complete(path, *, expected_id=None):
                 from .token_value_artifacts import verify_token_pair
                 if not verify_token_pair(path, pair, manifest, advantages):
                     return False
-            elif method["baseline_timing"] == "pre_fit":
+            elif method["baseline_timing"] in {"pre_fit", "pre_final_epoch"}:
                 frozen = json.loads((path / FROZEN_TARGETS).read_text())
                 if (advantages.get("version") != 2 or frozen.get("version") != 2
                         or frozen.get("digest") != digest({k: v for k, v in frozen.items() if k != "digest"})

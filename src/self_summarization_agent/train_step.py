@@ -24,7 +24,7 @@ from self_summarization_agent.train_grpo import group_samples_by_query
 from self_summarization_agent.trainer import _write_training_progress
 from self_summarization_agent.verl_ray_trainer import VerlRayPolicyTrainer
 from self_summarization_agent.rewards import (
-    BINARY_REWARD, MASKED_ROLLOUT_STATUSES, skip_rollout_samples, validate_reward_profile,
+    BINARY_REWARD, skip_rollout_samples, validate_reward_profile,
 )
 from self_summarization_agent.trajectory import (
     TOKEN_CACHE_FIELD,
@@ -103,11 +103,7 @@ def samples_from_rollout_rows(
     retain_critic_only_states: bool = False,
     reward_profile=BINARY_REWARD,
 ) -> list[Any]:
-    """Load verified caches, then apply rollout-level masks to training views only.
-
-    GRPO keeps fully masked failures for its per-rollout baseline. Value runs
-    retain critic-only states from eligible rollouts, never from those failures.
-    """
+    """Load verified caches and narrow policy loss only on training views."""
     samples = []
     for index, row in enumerate(rows, start=1):
         validate_reward_profile(row, reward_profile)
@@ -127,11 +123,12 @@ def samples_from_rollout_rows(
             raise ValueError(
                 f"Rollout row {index} is missing turn_records, trajectory_records, or turn_rewards"
             )
-        if skip_rollout_samples(row, for_value=retain_critic_only_states):
+        if skip_rollout_samples(row):
             continue
         row_samples = extract_training_samples(
             trajectory_records,
             turn_rewards,
+            rollout_status=row.get("status"),
             reward_profile=reward_profile,
             rollout_id=f"{row.get('query_id')}:{row.get('rollout_index')}",
             train_compaction_tokens=train_compaction_tokens,
@@ -162,15 +159,6 @@ def samples_from_rollout_rows(
             raise ValueError(
                 f"Rollout row {index} has uncached trainable samples: {', '.join(missing_cache_turn_ids)}"
             )
-        masked_rollout = row.get("status") in MASKED_ROLLOUT_STATUSES
-        for sample in row_samples:
-            mask = ([False] * len(sample.completion_mask) if masked_rollout
-                    else sample.policy_mask(sample.completion_mask, reward_profile))
-            if mask is not sample.completion_mask:
-                sample.completion_mask = mask
-                sample.reference_logprob = sum(
-                    prob for prob, keep in zip(sample.reference_logprobs, mask, strict=True) if keep
-                ) / max(1, sum(mask))
         samples.extend(row_samples)
     return samples
 
@@ -276,10 +264,10 @@ def run_train_step(
             critic_subprocess_seconds = time.monotonic() - critic_started
         from self_summarization_agent.segment_returns import ordered_rollout_chains
         from self_summarization_agent.separate_value import source_critic_identity
-        prefit = config.training.value.baseline_timing == "pre_fit"
+        frozen_baseline = config.training.value.baseline_timing in {"pre_fit", "pre_final_epoch"}
         resumed = validate_resume_checkpoint(checkpoint)
         source_identity = (source_critic_identity(checkpoint / CRITIC_DIR if resumed else
-                           config.training.value.model_path, resume=resumed) if prefit else None)
+                           config.training.value.model_path, resume=resumed) if frozen_baseline else None)
         chains = (ordered_rollout_chains(rows, samples, config.training.value.reward_profile)
                   if config.training.advantage_estimator == "compaction_gae_value" else [])
         fixed_advantages, critic_metrics = load_advantages(output / ADVANTAGES, samples,

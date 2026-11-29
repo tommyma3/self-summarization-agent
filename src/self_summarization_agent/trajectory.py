@@ -4,7 +4,7 @@ from dataclasses import dataclass
 import logging
 import math
 from typing import Any
-from self_summarization_agent.rewards import BINARY_REWARD, VOLUNTARY_STOPPING, read_rollout_reward, rollout_reward_values
+from self_summarization_agent.rewards import BINARY_REWARD, MALFORMED_STATUSES, VOLUNTARY_STOPPING, read_rollout_reward, rollout_reward_values
 from self_summarization_agent.token_stream import FULL_VOCAB_LOGPROBS, TITO_COLLECTION_VERSION, TITO_CONTRACT
 
 
@@ -63,8 +63,40 @@ class RLSample:
     reference_logprobs_mode: str | None = None
     collection_token_spans: list[dict[str, Any]] | None = None
     forced_completion_length: int | None = None
+    malformed_completion_length: int | None = None
+
+    def mark_malformed_completion(self, terminal_record: Mapping[str, Any], status: object) -> None:
+        """Locate the failed generation in immutable collection evidence."""
+        if self.turn_id != terminal_record["turn_id"]:
+            return
+        if status is None:
+            # Standalone records have no rollout status. A discarded history
+            # rewrite has no failed assistant completion at the end of its prefix.
+            if self.trainable_kind != "malformed" or self.messages[-1]["role"] != "assistant":
+                return
+        elif status not in MALFORMED_STATUSES:
+            return
+        if self.trainable_kind != "malformed":
+            raise ValueError(f"Malformed rollout ends with {self.trainable_kind!r}")
+        if self.has_exact_collection_tokens:
+            last = terminal_record["collection_tokens"]["generations"][-1]
+            length = len(last["completion_token_ids"])
+            if (last["full_token_ids"] != self.collection_full_token_ids
+                    or self.input_ids != self.collection_full_token_ids[:-1]
+                    or self.labels != self.collection_full_token_ids[1:]
+                    or (length and not all(self.collection_assistant_token_mask[-length:]))):
+                raise ValueError(f"Malformed turn {self.turn_id} needs an exact final sampled completion")
+        elif sum(m["role"] == "assistant" for m in self.messages) == 1:
+            # A legacy single-completion interval has no preceding policy action.
+            length = len(self.completion_mask)
+        else:
+            raise ValueError(f"Cannot locate malformed completion in {self.turn_id} without exact IDs")
+        self.malformed_completion_length = length
 
     def policy_mask(self, mask: list[bool], reward_profile: str) -> list[bool]:
+        if self.malformed_completion_length is not None:
+            length = self.malformed_completion_length
+            return mask[:-length] + [False] * length if length else mask
         if reward_profile != VOLUNTARY_STOPPING or self.trainable_kind != "forced_answer":
             return mask
         length = self.forced_completion_length
@@ -200,9 +232,8 @@ def apply_training_loss_mask(
 ) -> dict[str, Any] | None:
     """Apply the configured gradient mask without changing collected tokens.
 
-    Returns ``None`` when masking the compaction summary leaves no trainable
-    tokens: the record has nothing to optimize under the configured policy
-    and must be excluded from training.
+    Keep empty policy masks for critic states and for malformed runs that
+    contribute a reward to the GRPO group baseline.
     """
 
     updated = deepcopy(dict(cache))
@@ -263,7 +294,7 @@ def apply_training_loss_mask(
             )
         completion_mask[full_position - 1] = False
     if not any(completion_mask):
-        if not retain_critic_only_state:
+        if not retain_critic_only_state and record.get("termination_kind") != "malformed":
             return None
         updated["completion_mask"] = completion_mask
         updated["reference_logprob"] = 0.0
@@ -295,7 +326,7 @@ def record_has_training_tokens(
     path raises its own validation error instead of silently dropping data.
     """
 
-    if retain_critic_only_state:
+    if retain_critic_only_state or record.get("termination_kind") == "malformed":
         return True
     if train_compaction_tokens or not _record_ends_with_summary_generation(record):
         return True
@@ -828,18 +859,23 @@ def extract_training_samples(
     rewards: dict[str, float],
     *,
     rollout_id: str | None = None,
+    rollout_status: object = None,
     train_compaction_tokens: bool = True,
     retain_critic_only_states: bool = False,
     reward_profile=BINARY_REWARD,
 ) -> list[RLSample]:
-    """Extract the samples that are trainable under the loss-mask policy.
-
-    Identical to :func:`extract_trainable_samples` when training compaction
-    tokens; under the tool-calls-only policy it drops records whose mask
-    would empty out (summary-only intervals with no tool-call content).
-    """
-
+    """Build training views over the independently validated collection and cache."""
     samples = extract_trainable_samples(records, rewards, rollout_id=rollout_id, reward_profile=reward_profile)
+    for sample in samples:
+        if not sample.has_training_cache:
+            continue
+        sample.mark_malformed_completion(records[-1], rollout_status)
+        mask = sample.policy_mask(sample.completion_mask, reward_profile)
+        if mask is not sample.completion_mask:
+            sample.completion_mask = mask
+            sample.reference_logprob = sum(
+                prob for prob, keep in zip(sample.reference_logprobs, mask, strict=True) if keep
+            ) / max(1, sum(mask))
     if train_compaction_tokens or retain_critic_only_states:
         return samples
     record_by_turn_id = {

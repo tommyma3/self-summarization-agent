@@ -203,10 +203,10 @@ grouped = group_samples_by_query(samples)
 What the runtime returns:
 - `turn_records` as generation-level diagnostics for tool-call, summary, and final-answer steps
 - `trajectory_records` as the actual RL samples, one per compaction/final-answer interval
-- `turn_rewards` aligned with trajectory ids and shared across every interval in a rollout. By default, success earns 1 and failure earns 0, including malformed output, budget exhaustion, and overlong rollouts.
+- `turn_rewards` aligned with trajectory ids and shared across every interval in a rollout. By default, success earns 1 and failure earns 0, including unanswered BrowseComp format failures, budget exhaustion, and overlong rollouts. For terminal tasks a valid verifier score takes precedence over a format failure.
 - `summary_turns`, `retrieved_docids`, and `tool_call_counts`
 
-Each training interval begins with the same system instructions and the same original user request. After the first compaction, the latest compressed agent history is appended as a separate conditioning-only user message wrapped in `<summary>...</summary>`. On the OpenAI-compatible path, `search`, `get_document`, and `finish` are native function tools and tool results are linked `role: tool` messages. Summary boundaries are terminal runtime-control `user` messages, while forced-answer boundaries remain terminal runtime-control `system` messages; both are appended without changing the earlier interval prefix. API `tool_choice` disables tools for a summary or requires `finish` for a forced answer. The generated summary remains a normal assistant message and must contain `<summary>...</summary>`. The runtime stores its extracted body for metrics and diagnostics, then rewraps that body when constructing the next interval after the unchanged task prefix. The runtime preserves the structured assistant reasoning, tool calls, tool-call IDs, and full raw sampled completion.
+Each training interval begins with the same system instructions and the same original user request. After the first compaction, the latest compressed agent history is appended as a separate conditioning-only user message wrapped in `<summary>...</summary>`. On the OpenAI-compatible path, `search`, `get_document`, and `finish` are native function tools and tool results are linked `role: tool` messages. Summary boundaries are terminal runtime-control `user` messages, while forced-answer boundaries remain terminal runtime-control `system` messages; both are appended without changing the earlier interval prefix. API `tool_choice` disables tools for a summary or requires `finish` for a forced answer. The generated summary remains a normal assistant message and can contain either a `<summary>...</summary>` block or untagged summary text after thinking. The runtime stores the extracted summary for metrics and diagnostics, then rewraps that body when constructing the next interval after the unchanged task prefix. The runtime preserves the structured assistant reasoning, tool calls, tool-call IDs, and full raw sampled completion.
 
 The default training preset enables `rollout.browsecomp_native_tools` for offline vLLM BrowseComp-Plus rollouts. Native mode renders the three function schemas once at each interval start, dispatches calls parsed from sampled IDs, and appends linked tool results. Summary and forced-answer generations use constrained decoding. Use a fresh output directory when changing formats because the collection profiles differ.
 
@@ -384,8 +384,7 @@ scripts/train_iterations.sh --iterations 10 \
 
 Warmup collects exactly 50 training questions with four attempts each. The 200
 traces include failures; 40 questions (up to 160 eligible traces) fit the critic and 10 questions
-(up to 40 eligible traces) select its checkpoint. Malformed tool calls and empty summaries
-are excluded from both splits. Warmup requests no extra evaluation rollouts and
+(up to 40 eligible traces) select its checkpoint. Both splits include format failures with valid token evidence. Warmup requests no extra evaluation rollouts and
 preserves the existing 730/100 benchmark partition. The 10-question holdout is
 temporary warmup validation; its fixed-policy labels are not used to select
 checkpoints once the actor changes. A small number of positive outcomes limits
@@ -638,22 +637,27 @@ Useful `training.verl` knobs:
 - `model.chat_template_path` selects the agent chat template. The bundled Qwen3.5 template formats the initial system and user messages, including tool definitions and any carried summary. During the interval, the runtime appends generated tokens, tool results, and controls to the token ledger.
 - A successful compaction starts a fresh interval with the unchanged system instructions, unchanged original user request, and the latest `<summary>...</summary>`-wrapped compressed agent history; no raw assistant/tool tail is retained.
 - RL training data is produced as one sparse-masked sample per interval: action, tool-call, summary, and final-answer tokens are trainable, while tool results and runtime-control prompts are context-only.
-- Malformed tool calls and empty summaries terminate the rollout with reward 0. GRPO counts that rollout once in group reward normalization but masks every interval, including earlier actions, summaries, and the failing turn’s reasoning. Value training excludes the whole rollout. These training masks do not change the raw token ledger or the stored behavior log probabilities.
+- The runtime can route a recognizable JSON tool call or a complete native function missing its outer wrapper. Unrecoverable calls and empty, malformed, or oversized summaries terminate the rollout. A valid task verifier score applies to every interval. A format failure without a score receives zero. GRPO counts the run once and policy loss masks only the failed generation, including its reasoning. Segment critics train on every interval start and token critics train on sampled positions including the failed step.
 
 ### Launch voluntary-stopping runs
 
-Run each command separately from the repository root. Both presets use three compactions and a 16,000-token threshold. On a new machine, initialize each run root's `latest` pointer to the same base actor first; artifact directories are not version-controlled. The Segment Value command disables critic warmup so the two runs collect the same rollout budget.
+Run each command separately from the repository root. Both presets use three compactions and a 16,000-token threshold. For each fresh run root, initialize its `latest` pointer to the same base actor with `write_latest_checkpoint`. The Segment Value command disables critic warmup so the two runs collect the same rollout budget.
 
 ```bash
 scripts/train_iterations.sh --iterations 10 --config configs/train/native_grpo_voluntary_stopping.yaml \
-  --latest-root artifacts/train/qwen-bcplus-native-grpo-voluntary-stopping
+  --latest-root artifacts/train/qwen-bcplus-native-grpo-voluntary-stopping-format-recovery
 
 scripts/train_iterations.sh --iterations 10 --config configs/train/native_segment_gae_voluntary_stopping.yaml \
-  --latest-root artifacts/train/qwen-bcplus-native-segment-gae-voluntary-stopping \
+  --latest-root artifacts/train/qwen-bcplus-native-segment-gae-voluntary-stopping-pre-final-epoch-format-recovery \
   --set training.value_pretraining.enabled=false
 ```
 
-The Segment GAE preset fits its critic on GPUs 0–3 before the actor starts.
+The Segment GAE preset uses two critic passes on GPUs 0–3. With
+`training.value.baseline_timing=pre_final_epoch`, it refreshes segment GAE
+targets before each pass and freezes the last pass's starting values for PPO.
+With two passes, the actor uses values measured after pass one. With one pass,
+it uses the initial critic. Each iteration saves the fully fitted critic for
+the next iteration. The preset uses a fresh run root for this timing mode.
 The 32-rollout optimizer minibatch is **global**; the 8-prefix training limit
 and 8,192 padded-token budget are **per GPU**. Only prefix-end logits are
 gathered, so every interval keeps its original rollout weight and frozen GAE

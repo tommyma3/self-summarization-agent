@@ -6,7 +6,7 @@ from dataclasses import dataclass
 
 import torch
 
-from .token_value import token_diagnostics, token_positions, validate_token_samples
+from .token_value import critic_token_positions, token_diagnostics, validate_token_samples
 from .value_model import expected_binary_value, outcome_log_losses
 
 
@@ -31,7 +31,7 @@ class TokenValueTrainerMixin:
             raise ValueError(
                 "Full token interval exceeds critic capacity or vocabulary; never truncate"
             )
-        positions = [token_positions(s) for s in samples]
+        positions = [critic_token_positions(s) for s in samples]
         return PreparedTokens(
             [torch.tensor(s.input_ids, dtype=torch.long) for s in samples],
             [len(s.input_ids) for s in samples],

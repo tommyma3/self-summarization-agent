@@ -25,6 +25,7 @@ from self_summarization_agent.value_model import (
 from self_summarization_agent.value_diagnostics import value_diagnostics
 from self_summarization_agent.trainer import _write_training_progress
 from .token_value_trainer import TokenValueTrainerMixin
+from .segment_returns import segment_gae
 
 
 def tokenizer_signature(tokenizer):
@@ -288,13 +289,22 @@ class SeparateValueTrainer(TokenValueTrainerMixin):
             if scalar_targets is not None and scalar_targets != {sample_key(s): s.reward for s in samples}:
                 raise ValueError("Token MC only fits terminal rollout classes")
             return self.fit_tokens(samples, max_sequence_length=max_sequence_length)
+        values, metrics, _ = self._fit_prefixes(samples, max_sequence_length, scalar_targets, chains=None)
+        return values, metrics
+
+    def fit_with_epoch_baselines(self, samples, chains, *, max_sequence_length=None):
+        """Return fitted values, metrics and the values measured before the final pass."""
+        return self._fit_prefixes(samples, max_sequence_length, scalar_targets=None, chains=chains)
+
+    def _fit_prefixes(self, samples, max_sequence_length, scalar_targets, chains):
         self.synchronize()
         started = time.monotonic()
-        if self.method["estimator"] == "compaction_gae_value" and scalar_targets is None:
-            raise ValueError("GAE fitting requires frozen pre-fit scalar targets")
+        segment_critic = self.method["estimator"] == "compaction_gae_value"
+        if segment_critic and scalar_targets is None and chains is None:
+            raise ValueError("GAE fitting requires frozen scalar targets or rollout chains")
         validate_samples(samples, max_sequence_length, self.config.reward_profile)
         if not samples:
-            return [], {"value/optimizer_step_count": 0}
+            return [], {"value/optimizer_step_count": 0}, []
         if self.device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(self.device)
         prepared = self._prepare(samples, scalar_targets)
@@ -314,7 +324,17 @@ class SeparateValueTrainer(TokenValueTrainerMixin):
         keys = list(rollouts)
         initial_steps = self.update_count
         train_seconds = 0.0
+        epoch_values = None
         for epoch in range(self.config.fitting_epochs):
+            # Refresh GAE targets once per full pass. MC targets are the rollout
+            # rewards, so MC only needs the forward pass used by the actor.
+            if chains is not None and (segment_critic or epoch + 1 == self.config.fitting_epochs):
+                epoch_values, _, _ = self._evaluate_prepared(prepared)
+                if segment_critic:
+                    returns = segment_gae(chains, dict(zip(map(sample_key, samples), epoch_values)),
+                                          self.config.gae_lambda, self.config.reward_profile)
+                    targets = torch.tensor([returns[sample_key(s)]["target"] for s in samples], dtype=torch.float32)
+                    prepared.targets = two_hot_targets(targets, self.config.num_bins, self.config.reward_profile)
             random.Random(self.config.seed + self.update_count + epoch).shuffle(keys)
             self.model.train()
             self.head.train()
@@ -363,7 +383,7 @@ class SeparateValueTrainer(TokenValueTrainerMixin):
                 metrics[f"{prefix}/eval_seconds"] = stats["seconds"]
             print(f"[critic] epoch={epoch + 1}/{self.config.fitting_epochs} "
                   f"target_CE={metrics[f'{prefix}/target_ce']:.6f} train_seconds={elapsed:.2f}", flush=True)
-            if scalar_targets is None and self.config.num_bins == 2:
+            if scalar_targets is None and not segment_critic and self.config.num_bins == 2:
                 metrics[f"{prefix}/online_bce"] = metrics[f"{prefix}/target_ce"]
         self._progress("critic_final_predictions", force=True, state_count=len(samples))
         values, losses, stats = self._evaluate_prepared(prepared)
@@ -380,7 +400,7 @@ class SeparateValueTrainer(TokenValueTrainerMixin):
             "value/eval_scope": "training_collection", "value/fit_seconds": time.monotonic() - started,
             "value/peak_memory_bytes": torch.cuda.max_memory_allocated(self.device) if self.device.type == "cuda" else 0,
             "value/peak_reserved_memory_bytes": torch.cuda.max_memory_reserved(self.device) if self.device.type == "cuda" else 0})
-        return values, metrics
+        return values, metrics, epoch_values
 
     def save(self, path, checkpoint_id):
         path = Path(path)

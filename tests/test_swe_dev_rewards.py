@@ -22,12 +22,12 @@ from self_summarization_agent.iteration_launcher import _has_complete_raw_rollou
 
 @pytest.mark.parametrize("summary,status", [
     ("</think><summary></summary><|im_end|>", "empty_summary"),
-    ("</think>missing summary<|im_end|>", "malformed_tool_call"),
+    ("</think><summary>unfinished<|im_end|>", "malformed_tool_call"),
     ("</thinking><summary>good</summary><|im_end|>", "malformed_tool_call"),
     ("</think><summary>" + "x" * 101 + "</summary><|im_end|>", "summary_length_exceeded"),
     ("</think><summary>good</summary>", "malformed_tool_call"),
 ])
-def test_failed_summary_retains_raw_and_binary_penalty_is_trainable(tmp_path, summary, status):
+def test_failed_summary_retains_raw_and_passing_verifier_reward(tmp_path, summary, status):
     cfg, base = pilot_config(tmp_path)
     model = FixturePolicy([action(FIX_COMMAND), summary, *list(outputs())[5:]], raw_logprobs=True)
     raw = tmp_path / "raw.jsonl"
@@ -35,7 +35,8 @@ def test_failed_summary_retains_raw_and_binary_penalty_is_trainable(tmp_path, su
     collected = [json.loads(line) for line in raw.read_text().splitlines()]
     row = collected[0]
     assert row["status"] == status and row["benchmark_passed"]
-    assert set(row["turn_rewards"].values()) == {0.}
+    assert set(row["turn_rewards"].values()) == {1.}
+    assert row["judge"]["outcome"] == "correct_answer"
     assert row["trajectory_records"][-1]["completion"].endswith(summary)
     assert len(row["trajectory_records"]) == 1
     selected, report = select_training_rows(collected, cfg)

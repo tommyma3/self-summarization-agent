@@ -75,11 +75,12 @@ def _validate_cached_row(
     retain_critic_only_states: bool = False,
 ) -> None:
     _validate_judged_row(row, index=index, expected_checkpoint_id=expected_checkpoint_id)
-    if skip_rollout_samples(row, for_value=retain_critic_only_states):
+    if skip_rollout_samples(row):
         return
     samples = extract_training_samples(
         row["trajectory_records"],
         row["turn_rewards"],
+        rollout_status=row.get("status"),
         reward_profile=artifact_reward_profile(row),
         rollout_id=f"{row.get('query_id')}:{row.get('rollout_index')}",
         train_compaction_tokens=train_compaction_tokens,
@@ -99,7 +100,7 @@ def _row_has_current_training_cache(
     train_compaction_tokens: bool = True,
     retain_critic_only_states: bool = False,
 ) -> bool:
-    if skip_rollout_samples(row, for_value=retain_critic_only_states):
+    if skip_rollout_samples(row):
         return True
     rewards = row.get("turn_rewards")
     if not isinstance(rewards, dict):
@@ -368,7 +369,7 @@ def run_cache_step(
 
     active_scorer = scorer
     for row in pending_rows:
-        if skip_rollout_samples(row, for_value=config.training.value.enabled):
+        if skip_rollout_samples(row):
             append_jsonl(output, row)
             continue
         cache_candidate = _materialize_rollout_native_training_caches(

@@ -84,8 +84,11 @@ def test_evalset_metrics_on_same_policy_eval_states(tmp_path):
     for gen in row_a["trajectory_records"][0]["collection_tokens"]["generations"]:
         gen["logprobs_mode"] = "grammar_masked_logprobs"
     eval_file = rollouts / "iteration-00000.eval.jsonl"
-    write_jsonl(eval_file, [row_a, row_b, dict(row_a, rollout_index=1, status="empty_summary"),
-                            dict(row_b, rollout_index=1, status="malformed_tool_call")])
+    failures = [dict(deepcopy(row), rollout_index=1, status=status)
+                for row, status in [(row_a, "empty_summary"), (row_b, "malformed_tool_call")]]
+    for row in failures:
+        row["trajectory_records"][-1]["termination_kind"] = "malformed"
+    write_jsonl(eval_file, [row_a, row_b, *failures])
     before = eval_file.read_bytes()
 
     metrics = critic_step.evaluate_on_eval_collection(ConstantCritic(), rollouts / "iteration-00001.jsonl", "iteration-00000")
@@ -94,10 +97,10 @@ def test_evalset_metrics_on_same_policy_eval_states(tmp_path):
     assert metrics["value/evalset/data_policy_id"] == "iteration-00000"
     assert metrics["value/evalset/eval_scope"] == "same_policy_eval_collection"
     assert metrics["value/evalset/native_cache_fail_count"] == 0
-    assert metrics["value/evalset/state_count"] == 3
-    assert metrics["value/evalset/rollout_count"] == 2
-    assert metrics["value/evalset/initial/state_count"] == 2
-    assert metrics["value/evalset/post_compaction/state_count"] == 1
+    assert metrics["value/evalset/state_count"] == 6
+    assert metrics["value/evalset/rollout_count"] == 4
+    assert metrics["value/evalset/initial/state_count"] == 4
+    assert metrics["value/evalset/post_compaction/state_count"] == 2
     # Constant zero value: correct exactly on successful rollouts.
     assert metrics["value/evalset/classification_accuracy"] == pytest.approx(0.5)
     assert metrics["value/evalset/bce"] == pytest.approx(math.log(2))

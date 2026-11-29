@@ -566,7 +566,7 @@ def _has_complete_cached_rollouts(
         )
         if not isinstance(turn_rewards, dict):
             raise ValueError(f"Cannot resume from {path}: row {index} is missing turn_rewards")
-        if skip_rollout_samples(row, for_value=retain_critic_only_states):
+        if skip_rollout_samples(row):
             continue
         trainable_turn_ids = {
             record.get("turn_id")
@@ -635,7 +635,7 @@ def _has_inline_cached_rollouts(
             trajectory_records,
             context=f"Cannot use inline cache from {path}: row {index}",
         )
-        if skip_rollout_samples(row, for_value=retain_critic_only_states):
+        if skip_rollout_samples(row):
             continue
         trainable_turn_ids = {
             record.get("turn_id")

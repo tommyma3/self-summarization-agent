@@ -135,11 +135,12 @@ def write_eval_metrics(
         outcome = judge.get("outcome")
         if outcome == "correct_answer":
             correct += 1
-        if outcome == "malformed_tool_call":
+        termination = row.get("status", outcome)
+        if termination == "malformed_tool_call":
             malformed += 1
-        if outcome == "empty_summary":
+        if termination == "empty_summary":
             empty_summary += 1
-        if outcome == "summary_length_exceeded":
+        if termination == "summary_length_exceeded":
             summary_length_exceeded += 1
         if judge.get("parse_error"):
             parse_errors += 1
