@@ -37,6 +37,7 @@ def test_voluntary_stopping_presets_match_force_answer_controls(method: str) -> 
     overrides = {
         "benchmark.reward_profile": "voluntary_stopping",
         "training.verl.fsdp.sparse_policy_head": True,
+        "training.verl.fsdp.ppo_max_token_len_per_gpu": 16_384,
         "training.verl.fsdp.zero_advantage_forward_only": True,
         "rollout.completion_driven": True,
         "rollout.cache_gpu_ids": [0, 1, 2, 3],

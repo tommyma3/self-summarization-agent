@@ -201,7 +201,7 @@ training:
       sparse_policy_head: true
       zero_advantage_forward_only: true
       ppo_micro_batch_size_per_gpu: 1
-      ppo_max_token_len_per_gpu: 12288
+      ppo_max_token_len_per_gpu: 16384
       log_prob_micro_batch_size_per_gpu: 1
       log_prob_max_token_len_per_gpu: 12288
       use_dynamic_bsz: true
