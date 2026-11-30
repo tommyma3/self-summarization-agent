@@ -836,6 +836,10 @@ class VerlRayPolicyTrainer:
             init_kwargs["num_cpus"] = self.training_config.verl.num_cpus
         self._owns_ray = not ray.is_initialized()
         if self._owns_ray:
+            # Import the native worker dependencies before Ray starts background
+            # threads. Concurrent dlopen and pthread_create can abort the driver
+            # in _dl_allocate_tls_init on glibc 2.31 (glibc bug 19329).
+            _require_verl_worker_group()
             print("[VerlRayPolicyTrainer] Initializing local Ray runtime", flush=True)
             ray.init(**init_kwargs)
 

@@ -1,4 +1,5 @@
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -62,6 +63,18 @@ def patch_fake_dataproto(monkeypatch) -> None:
         "_require_verl_ray",
         lambda: (FakeNumpy, object(), FakeDataProto),
     )
+
+
+def test_driver_imports_worker_dependencies_before_starting_ray(monkeypatch):
+    events = []
+    ray = SimpleNamespace(is_initialized=lambda: False, init=lambda **kwargs: events.append("ray.init"))
+    monkeypatch.setattr(verl_ray_trainer, "_require_verl_ray", lambda: (FakeNumpy, ray, FakeDataProto))
+    monkeypatch.setattr(verl_ray_trainer, "_require_verl_worker_group", lambda: events.append("imports"))
+    monkeypatch.setattr(verl_ray_trainer, "VerlFSDPWorkerGroup", lambda *args: events.append("workers"))
+
+    VerlRayPolicyTrainer(ModelConfig(model_path="/models/policy"), TrainingConfig(), "base")
+
+    assert events == ["imports", "ray.init", "workers"]
 
 
 def test_build_verl_fsdp_worker_config_maps_repo_training_knobs() -> None:
