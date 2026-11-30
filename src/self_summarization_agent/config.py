@@ -501,6 +501,8 @@ class TrainingConfig:
     max_grad_norm: float = 1.0
     train_compaction_tokens: bool = True
     advantage_estimator: str = "group_relative"
+    frozen_segment_critic: str | None = None
+    segment_correction_rms_ratio: float = 0.0
     value: CompactionValueConfig = field(default_factory=CompactionValueConfig)
     # Keep this outside value: historical target files fingerprint that dataclass.
     value_pretraining: ValuePretrainingConfig = field(default_factory=ValuePretrainingConfig)
@@ -515,6 +517,11 @@ class TrainingConfig:
             raise ValueError("Value pretraining requires an enabled separate critic")
         if self.value.separate and not self.train_compaction_tokens:
             raise ValueError("Separate MC preset requires all assistant tokens, including compactions")
+        ratio = self.segment_correction_rms_ratio
+        if not math.isfinite(ratio) or ratio < 0:
+            raise ValueError("segment_correction_rms_ratio must be finite and nonnegative")
+        if ratio and (self.advantage_estimator != "group_relative" or not self.frozen_segment_critic):
+            raise ValueError("A segment correction requires GRPO and a frozen_segment_critic")
         supported = {"group_relative", "compaction_mc_value", "compaction_gae_value", "token_mc_value"}
         if self.advantage_estimator not in supported:
             raise ValueError(

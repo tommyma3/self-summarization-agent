@@ -279,6 +279,12 @@ def run_train_step(
             critic_metrics.update(json.loads(timing_path.read_text()))
         critic_metrics["value/critic_subprocess_seconds"] = critic_subprocess_seconds
 
+    policy_batch = None
+    if config.training.segment_correction_rms_ratio:
+        from .segment_correction import prepare_corrected_grpo_batch
+        policy_batch, correction_metrics = prepare_corrected_grpo_batch(grouped_samples, config, checkpoint)
+        print(f"[train_step] Frozen critic correction: {correction_metrics}", flush=True)
+
     if trainer is None:
         model_config = replace(config.model, model_path=str(checkpoint))
         # Shutdown any stale Ray instance from a previous failed run
@@ -315,6 +321,9 @@ def run_train_step(
         metrics = trainer.step(grouped_samples, fixed_advantages=fixed_advantages)
         metrics.extra_metrics.update(critic_metrics)
         metrics.extra_metrics["actor/update_seconds"] = time.monotonic() - actor_started
+    elif policy_batch is not None:
+        metrics = trainer.step(grouped_samples, policy_batch=policy_batch)
+        metrics.extra_metrics.update(correction_metrics)
     else:
         metrics = trainer.step(grouped_samples)
     if config.benchmark.name == "swe-dev":

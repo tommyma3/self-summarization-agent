@@ -1066,7 +1066,7 @@ class VerlRayPolicyTrainer:
             epochs_started=epoch + 1,
         )
 
-    def _step_grpo_fsdp(self, grouped_samples: dict[str, list[RLSample]]) -> UpdateMetrics:
+    def _step_grpo_fsdp(self, grouped_samples: dict[str, list[RLSample]], policy_batch=None) -> UpdateMetrics:
         """Clipped GRPO update over every collected trace with trainable tokens.
 
         Trace handling matches the frozen-advantage (separate critic) update:
@@ -1074,7 +1074,8 @@ class VerlRayPolicyTrainer:
         advantage, and alignment padding never discards samples.
         """
         _validate_grpo_training_config(self.training_config)
-        policy_batch = _prepare_policy_batch(grouped_samples, include_zero_advantage=True)
+        if policy_batch is None:
+            policy_batch = _prepare_policy_batch(grouped_samples, include_zero_advantage=True)
         if not policy_batch.flat_samples or not policy_batch.contributing:
             return _metrics_without_update(policy_batch)
         metrics = UpdateMetrics(
@@ -1161,7 +1162,9 @@ class VerlRayPolicyTrainer:
         metrics.extra_metrics.update({"actor/early_stop": result.stopped, "actor/epochs_started": result.epochs_started})
         return metrics
 
-    def step(self, grouped_samples: dict[str, list[RLSample]], *, fixed_advantages=None) -> UpdateMetrics:
+    def step(self, grouped_samples: dict[str, list[RLSample]], *, fixed_advantages=None, policy_batch=None) -> UpdateMetrics:
+        if bool(self.training_config.segment_correction_rms_ratio) != (policy_batch is not None):
+            raise ValueError("Corrected GRPO requires a prepared policy batch")
         if self.training_config.value.separate:
             if fixed_advantages is None:
                 raise ValueError("Separate critic actor update requires fitted advantages")
@@ -1170,6 +1173,8 @@ class VerlRayPolicyTrainer:
             raise ValueError("Fixed advantages require separate critic mode")
         if self.training_config.value.enabled:
             return self._step_compaction_value_fsdp(grouped_samples)
+        if policy_batch is not None:
+            return self._step_grpo_fsdp(grouped_samples, policy_batch)
         return self._step_grpo_fsdp(grouped_samples)
 
     def save_checkpoint(self, path: str) -> None:
