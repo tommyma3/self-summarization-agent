@@ -142,6 +142,11 @@ class SeparateValueTrainer(TokenValueTrainerMixin):
             count = len(config.gpu_ids)
             if self.device.index != 0 or torch.cuda.device_count() < count:
                 raise ValueError("Multi-GPU critic requires cuda:0 and all configured GPUs visible")
+            # Fused norm kernels can use stock Triton even when other FLA
+            # kernels use CachedAutotuner, which overrides run().
+            from triton.runtime.autotuner import Autotuner
+
+            _guard_fla_autotuners(Autotuner)
             fla_cache = sys.modules.get("fla.ops.utils.cache")
             if fla_cache is not None:
                 _guard_fla_autotuners(fla_cache.CachedAutotuner)
