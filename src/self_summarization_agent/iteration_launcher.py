@@ -971,7 +971,8 @@ def run_training_iteration(
             from .separate_value import CRITIC_DIR, CRITIC_MANIFEST, method_spec
             manifest = json.loads((current.path / CRITIC_DIR / CRITIC_MANIFEST).read_text())
             saved_estimator = manifest.get("method", {}).get("estimator", "compaction_mc_value")
-            if "token_mc_value" in {saved_estimator, config.training.advantage_estimator} and (
+            methods = {saved_estimator, config.training.advantage_estimator}
+            if methods.intersection({"token_mc_value", "hierarchical_gae_value"}) and (
                 manifest.get("method") != method_spec(config.training.value, config.training.advantage_estimator)
             ):
                 raise ValueError("Cannot resume across token/interval critic methods; start a fresh experiment")

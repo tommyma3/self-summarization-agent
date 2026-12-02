@@ -6,7 +6,7 @@ import hashlib
 import json
 import math
 from pathlib import Path
-from typing import Any
+from typing import Any, ClassVar
 
 import yaml
 
@@ -329,6 +329,7 @@ class VerlRayConfig:
 
 @dataclass(slots=True)
 class CompactionValueConfig:
+    expected_anchor: ClassVar[str] = "first_generation_prompt_end"
     reward_profile: str = BINARY_REWARD
     enabled: bool = False
     num_bins: int = 2
@@ -433,11 +434,24 @@ class CompactionValueConfig:
             or self.head_learning_rate <= 0
         ):
             raise ValueError("training.value.head_learning_rate must be finite and positive")
-        if self.state_anchor != "first_generation_prompt_end":
-            raise ValueError(
-                "training.value.state_anchor currently supports only "
-                "'first_generation_prompt_end'"
-            )
+        if self.state_anchor != self.expected_anchor:
+            raise ValueError(f"training.value.state_anchor must be {self.expected_anchor!r}")
+
+
+@dataclass(slots=True)
+class HierarchicalValueConfig(CompactionValueConfig):
+    expected_anchor: ClassVar[str] = "generation_prompt_end"
+    state_anchor: str = "generation_prompt_end"
+    baseline_timing: str = "pre_fit"
+    gae_lambda: float = 0.90  # Research-turn trace.
+    summary_gae_lambda: float = 1.0
+
+    def __post_init__(self):
+        CompactionValueConfig.__post_init__(self)
+        if not self.separate or self.baseline_timing != "pre_fit":
+            raise ValueError("Hierarchical GAE requires a separate pre_fit critic")
+        if type(self.summary_gae_lambda) not in (int, float) or not 0 <= self.summary_gae_lambda <= 1:
+            raise ValueError("training.value.summary_gae_lambda must be finite and in [0, 1]")
 
 
 @dataclass(slots=True)
@@ -522,16 +536,18 @@ class TrainingConfig:
             raise ValueError("segment_correction_rms_ratio must be finite and nonnegative")
         if ratio and (self.advantage_estimator != "group_relative" or not self.frozen_segment_critic):
             raise ValueError("A segment correction requires GRPO and a frozen_segment_critic")
-        supported = {"group_relative", "compaction_mc_value", "compaction_gae_value", "token_mc_value"}
+        supported = {"group_relative", "compaction_mc_value", "compaction_gae_value", "token_mc_value", "hierarchical_gae_value"}
         if self.advantage_estimator not in supported:
             raise ValueError(
                 f"training.advantage_estimator must be one of {sorted(supported)}, "
                 f"got {self.advantage_estimator!r}"
             )
-        if self.value.enabled != (self.advantage_estimator in {"compaction_mc_value", "compaction_gae_value", "token_mc_value"}):
+        if self.advantage_estimator == "hierarchical_gae_value" and not isinstance(self.value, HierarchicalValueConfig):
+            raise ValueError("Hierarchical GAE requires hierarchical value settings")
+        if self.value.enabled != (self.advantage_estimator != "group_relative"):
             raise ValueError(
                 "training.value.enabled must be true exactly when "
-                "training.advantage_estimator is compaction_mc_value, compaction_gae_value or token_mc_value"
+                "training.advantage_estimator uses a value critic"
             )
         if self.advantage_estimator == "token_mc_value" and (
             not self.value.separate or self.value.num_bins != 2
@@ -576,6 +592,8 @@ class TrainConfig:
             or not self.rollout.require_exact_token_ids
         ):
             raise ValueError("rollout.browsecomp_native_tools requires BrowseComp and exact offline vLLM collection")
+        if self.training.advantage_estimator == "hierarchical_gae_value" and not self.rollout.require_exact_token_ids:
+            raise ValueError("Hierarchical GAE requires exact collection IDs")
         if self.training.advantage_estimator == "token_mc_value" and (
             self.benchmark.name != "browsecomp" or not self.rollout.require_exact_token_ids
         ):
@@ -676,9 +694,11 @@ def _load_training_config(raw: dict[str, Any]) -> TrainingConfig:
     fsdp_section = verl_section.pop("fsdp", {})
     if not isinstance(fsdp_section, dict):
         raise ValueError("Config section 'training.verl.fsdp' must be a mapping")
+    value_type = (HierarchicalValueConfig if training_section.get("advantage_estimator") == "hierarchical_gae_value"
+                  else CompactionValueConfig)
     return TrainingConfig(
         **training_section,
-        value=CompactionValueConfig(**value_section),
+        value=value_type(**value_section),
         value_pretraining=ValuePretrainingConfig(**pretraining_section),
         verl=VerlRayConfig(**verl_section, fsdp=VerlFSDPConfig(**fsdp_section)),
     )

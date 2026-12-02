@@ -64,6 +64,9 @@ class RLSample:
     collection_token_spans: list[dict[str, Any]] | None = None
     forced_completion_length: int | None = None
     malformed_completion_length: int | None = None
+    # (prompt length, prompt + completion length) from each verified backend generation.
+    generation_bounds: tuple[tuple[int, int], ...] = ()
+    generation_turn_ids: tuple[str, ...] = ()
 
     def mark_malformed_completion(self, terminal_record: Mapping[str, Any], status: object) -> None:
         """Locate the failed generation in immutable collection evidence."""
@@ -845,6 +848,9 @@ def extract_trainable_samples(
                 reference_logprob_source=(record.get(TOKEN_CACHE_FIELD) or {}).get("reference_logprob_source"),
                 reference_logprobs_mode=(record.get(TOKEN_CACHE_FIELD) or {}).get("logprobs_mode"),
                 collection_token_spans=deepcopy((record.get("collection_tokens") or {}).get("spans")),
+                generation_bounds=tuple((len(g["prompt_token_ids"]), len(g["full_token_ids"]))
+                                        for g in (record.get("collection_tokens") or {}).get("generations", [])),
+                generation_turn_ids=tuple(record.get("turn_ids") or []),
                 forced_completion_length=forced_length,
             )
         )

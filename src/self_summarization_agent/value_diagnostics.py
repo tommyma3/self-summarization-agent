@@ -81,12 +81,16 @@ def prediction_metrics(
     return result
 
 
-def value_diagnostics(samples, values, losses, *, prefix: str, detailed: bool = True, reward_profile=BINARY_REWARD) -> dict[str, Any]:
+def value_diagnostics(samples, values, losses, *, prefix: str, detailed: bool = True, reward_profile=BINARY_REWARD,
+                      granularity=None) -> dict[str, Any]:
     """Include metadata-derived state strata; absent legacy metadata is unknown.
 
     Each stratum recomputes rollout weights among its own real eligible states.
     Training-batch evaluations must not be labeled held-out validation.
     """
+    if granularity == "decision":
+        from .hierarchical_value import decision_diagnostics
+        return decision_diagnostics(samples, values, losses, prefix=prefix, detailed=detailed, reward_profile=reward_profile)
     if values and isinstance(values[0], list):
         from .token_value import token_diagnostics
         return token_diagnostics(samples, values, losses, prefix=prefix, detailed=detailed)

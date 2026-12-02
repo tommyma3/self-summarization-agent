@@ -1136,8 +1136,8 @@ class VerlRayPolicyTrainer:
         _validate_grpo_training_config(self.training_config)
         samples = _flatten_grouped_samples(grouped_samples)
         validate_samples(samples, self.training_config.max_sequence_length, self.training_config.value.reward_profile)
-        advantages = (validate_token_advantages(samples, fixed_advantages)
-                if self.training_config.advantage_estimator == "token_mc_value" else
+        advantages = (validate_token_advantages(samples, fixed_advantages, self.training_config.value.reward_profile)
+                if self.training_config.advantage_estimator in {"token_mc_value", "hierarchical_gae_value"} else
                 validate_advantages(samples, fixed_advantages, self.training_config.value.reward_profile))
         contributing = [(s, a) for s, a in zip(samples, advantages) if any(s.completion_mask)]
         metrics = UpdateMetrics(sample_count=len(samples),

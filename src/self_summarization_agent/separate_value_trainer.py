@@ -66,7 +66,7 @@ class SeparateValueForward(torch.nn.Module):
         self.model, self.head = model, head
         self.use_causal_mask_only = estimator == "compaction_gae_value" and model.config.model_type == "qwen3_5_text"
 
-    def forward(self, ids, lengths, sampled_positions=None):
+    def forward(self, ids, lengths, sampled_positions=None, summary_mask=None):
         positions = torch.arange(ids.shape[1], device=ids.device)[None, :].expand_as(ids)
         mask = None if self.use_causal_mask_only else positions < lengths[:, None]
         hidden = self.model(input_ids=ids, position_ids=positions, attention_mask=mask,
@@ -74,7 +74,8 @@ class SeparateValueForward(torch.nn.Module):
         rows = torch.arange(ids.shape[0], device=ids.device)
         if sampled_positions is None:
             return self.head(hidden[rows, lengths - 1])
-        return self.head(hidden[rows[:, None], sampled_positions])
+        states = hidden[rows[:, None], sampled_positions]
+        return self.head(states) if summary_mask is None else self.head(states, summary_mask)
 
 
 class SeparateValueTrainer(TokenValueTrainerMixin):
@@ -86,6 +87,7 @@ class SeparateValueTrainer(TokenValueTrainerMixin):
         ):
             raise ValueError("Token MC requires a separate two-bin pre_fit critic")
         self.config = config
+        self.hierarchical = advantage_estimator == "hierarchical_gae_value"
         self.method = method_spec(config, advantage_estimator)
         self.frozen_digest = None
         self.source_critic_identity = None
@@ -95,10 +97,10 @@ class SeparateValueTrainer(TokenValueTrainerMixin):
         self._last_progress = float("-inf")
         self.detailed_diagnostics = False
         self.source = str(source)
-        if advantage_estimator == "token_mc_value" and (Path(source) / CRITIC_MANIFEST).exists():
+        if advantage_estimator in {"hierarchical_gae_value", "token_mc_value"} and (Path(source) / CRITIC_MANIFEST).exists():
             initializer = json.loads((Path(source) / CRITIC_MANIFEST).read_text())
             if initializer.get("method") != self.method:
-                raise ValueError("Token critic initializer has a different method/granularity")
+                raise ValueError("Critic initializer has a different method/granularity")
         if resume:
             manifest = json.loads((Path(source) / CRITIC_MANIFEST).read_text())
             if manifest.get("method") != self.method:
@@ -131,7 +133,8 @@ class SeparateValueTrainer(TokenValueTrainerMixin):
         with torch.random.fork_rng(devices=[]):
             torch.random.default_generator.manual_seed(config.seed)
             self.head, found = load_value_head(source, hidden_size=model_hidden_size(self.model),
-                                               zero_initialize=config.zero_initialize_head, num_bins=config.num_bins, reward_profile=config.reward_profile)
+                                               zero_initialize=config.zero_initialize_head, num_bins=config.num_bins,
+                                               reward_profile=config.reward_profile, hierarchical=self.hierarchical)
         if resume and not found:
             raise ValueError("Resumed critic is missing its value head")
         self.head.to(device=self.device, dtype=torch_dtype)
@@ -239,14 +242,14 @@ class SeparateValueTrainer(TokenValueTrainerMixin):
         return self._value_forward(ids, lengths)
 
     def logits(self, samples):
-        if self.method["estimator"] == "token_mc_value":
+        if self.method["estimator"] in {"token_mc_value", "hierarchical_gae_value"}:
             prepared = self._prepare_tokens(samples)
             return self._token_logits(prepared, list(range(len(samples))))
         prepared = self._prepare(samples)
         return self._logits_prepared(prepared, list(range(len(samples))))
 
     def evaluate(self, samples, *, require_reference_logprobs=True):
-        if self.method["estimator"] == "token_mc_value":
+        if self.method["estimator"] in {"token_mc_value", "hierarchical_gae_value"}:
             return self.evaluate_tokens(samples, require_reference_logprobs=require_reference_logprobs)
         validate_samples(samples, reward_profile=self.config.reward_profile, require_reference_logprobs=require_reference_logprobs)
         return self._evaluate_prepared(self._prepare(samples))[:2]
@@ -290,6 +293,8 @@ class SeparateValueTrainer(TokenValueTrainerMixin):
             "prefix_tokens_per_second": tokens / elapsed, "padding_fraction": 1 - tokens / padded_tokens}
 
     def fit(self, samples, *, max_sequence_length=None, scalar_targets=None):
+        if self.hierarchical:
+            return self.fit_tokens(samples, max_sequence_length=max_sequence_length, decision_targets=scalar_targets)
         if self.method["estimator"] == "token_mc_value":
             if scalar_targets is not None and scalar_targets != {sample_key(s): s.reward for s in samples}:
                 raise ValueError("Token MC only fits terminal rollout classes")

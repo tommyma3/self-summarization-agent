@@ -269,7 +269,7 @@ def run_train_step(
         source_identity = (source_critic_identity(checkpoint / CRITIC_DIR if resumed else
                            config.training.value.model_path, resume=resumed) if frozen_baseline else None)
         chains = (ordered_rollout_chains(rows, samples, config.training.value.reward_profile)
-                  if config.training.advantage_estimator == "compaction_gae_value" else [])
+                  if config.training.advantage_estimator in {"compaction_gae_value", "hierarchical_gae_value"} else [])
         fixed_advantages, critic_metrics = load_advantages(output / ADVANTAGES, samples,
             checkpoint_id, config.training.value, estimator=config.training.advantage_estimator,
             chains=chains, source_identity=source_identity)

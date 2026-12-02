@@ -78,8 +78,9 @@ def outcome_log_losses(logits: torch.Tensor, rewards: torch.Tensor, reward_profi
     return (-torch.where(targets.bool(), positive, negative)).clamp_min(0)
 
 
-def value_head_manifest(hidden_size: int, num_bins: int, reward_profile=BINARY_REWARD) -> dict:
-    return {"version": VALUE_HEAD_VERSION, "hidden_size": hidden_size, "num_bins": num_bins,
+def value_head_manifest(hidden_size: int, num_bins: int, reward_profile=BINARY_REWARD, *, hierarchical=False) -> dict:
+    return {**({"heads": ["research", "summary"]} if hierarchical else {}),
+            "version": VALUE_HEAD_VERSION, "hidden_size": hidden_size, "num_bins": num_bins,
             "reward_profile": reward_profile, "support": value_support(num_bins, reward_profile),
             "target_encoding": "two_hot"}
 
@@ -127,7 +128,7 @@ def rollout_normalized_value_loss(
 
 
 class CompactionValueHead(torch.nn.Module):
-    def __init__(self, hidden_size: int, *, zero_initialize: bool = True, num_bins: int = 2, reward_profile=BINARY_REWARD) -> None:
+    def __init__(self, hidden_size: int, *, zero_initialize: bool = True, num_bins: int = 2, reward_profile=BINARY_REWARD, hierarchical=False) -> None:
         super().__init__()
         value_support(num_bins, reward_profile)
         self.reward_profile = reward_profile
@@ -136,8 +137,20 @@ class CompactionValueHead(torch.nn.Module):
             torch.nn.init.zeros_(self.projection.weight)
             torch.nn.init.zeros_(self.projection.bias)
 
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return self.projection(hidden_states)
+        self.summary_projection = None
+        if hierarchical:
+            self.summary_projection = torch.nn.Linear(hidden_size, num_bins)
+            if zero_initialize:
+                torch.nn.init.zeros_(self.summary_projection.weight)
+                torch.nn.init.zeros_(self.summary_projection.bias)
+
+    def forward(self, hidden_states: torch.Tensor, summary_mask=None) -> torch.Tensor:
+        research_logits = self.projection(hidden_states)
+        if self.summary_projection is None:
+            return research_logits
+        if summary_mask is None or summary_mask.shape != hidden_states.shape[:-1]:
+            raise ValueError("Two-head value prediction needs one role per decision")
+        return torch.where(summary_mask.unsqueeze(-1), self.summary_projection(hidden_states), research_logits)
 
 
 def model_hidden_size(model: Any) -> int:
@@ -186,7 +199,8 @@ def save_value_head(head: CompactionValueHead, checkpoint_path: str | Path) -> N
     )
     manifest_path.write_text(
         json.dumps(
-            value_head_manifest(head.projection.in_features, head.projection.out_features, head.reward_profile),
+            value_head_manifest(head.projection.in_features, head.projection.out_features, head.reward_profile,
+                                hierarchical=head.summary_projection is not None),
             indent=2,
             sort_keys=True,
         )
@@ -202,6 +216,7 @@ def load_value_head(
     zero_initialize: bool,
     num_bins: int = 2,
     reward_profile: str = BINARY_REWARD,
+    hierarchical: bool = False,
 ) -> tuple[CompactionValueHead, bool]:
     path = Path(checkpoint_path)
     weights_path = path / VALUE_HEAD_FILENAME
@@ -216,13 +231,14 @@ def load_value_head(
     if not manifest_path.exists() and legacy_manifest_path.exists():
         manifest_path = legacy_manifest_path
 
-    head = CompactionValueHead(hidden_size, zero_initialize=zero_initialize, num_bins=num_bins, reward_profile=reward_profile)
+    head = CompactionValueHead(hidden_size, zero_initialize=zero_initialize, num_bins=num_bins, reward_profile=reward_profile,
+                               hierarchical=hierarchical)
     if not weights_path.exists() and not manifest_path.exists():
         return head, False
     if not weights_path.exists() or not manifest_path.exists():
         raise ValueError(f"Incomplete compaction value-head checkpoint in {path}")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if manifest != value_head_manifest(hidden_size, num_bins, reward_profile):
+    if manifest != value_head_manifest(hidden_size, num_bins, reward_profile, hierarchical=hierarchical):
         raise ValueError("Compaction value-head manifest does not match the policy model")
     head.load_state_dict(load_file(str(weights_path)))
     return head, True

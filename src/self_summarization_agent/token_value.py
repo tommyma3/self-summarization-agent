@@ -5,6 +5,7 @@ from collections import Counter
 from dataclasses import dataclass
 from types import SimpleNamespace
 
+from .rewards import BINARY_REWARD
 from .separate_value import sample_key, validate_samples
 from .token_stream import FULL_VOCAB_LOGPROBS
 from .trajectory import (
@@ -27,8 +28,8 @@ def token_positions(sample):
     return tuple(i for i, enabled in enumerate(sample.completion_mask) if enabled)
 
 
-def validate_token_samples(samples, max_sequence_length=None, *, require_reference_logprobs=True):
-    validate_samples(samples, max_sequence_length, require_reference_logprobs=require_reference_logprobs)
+def validate_token_samples(samples, max_sequence_length=None, *, require_reference_logprobs=True, reward_profile=BINARY_REWARD):
+    validate_samples(samples, max_sequence_length, reward_profile, require_reference_logprobs=require_reference_logprobs)
     for s in samples:
         if require_reference_logprobs and s.reference_logprob_source not in {
             REFERENCE_LOGPROB_SOURCE_VLLM_ROLLOUT,
@@ -74,8 +75,8 @@ class TokenAdvantages:
         return result
 
 
-def validate_token_advantages(samples, advantages):
-    validate_token_samples(samples)
+def validate_token_advantages(samples, advantages, reward_profile=BINARY_REWARD):
+    validate_token_samples(samples, reward_profile=reward_profile)
     keys = [sample_key(s) for s in samples]
     if len(set(keys)) != len(keys) or set(advantages) != set(keys):
         raise ValueError("Token advantages require complete unique interval keys")

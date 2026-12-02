@@ -31,6 +31,12 @@ def method_spec(config, estimator="compaction_mc_value"):
                 "class_order": [0, 1], "support": value_support(2, config.reward_profile), "num_bins": 2,
                 "reward_profile": config.reward_profile,
                 "baseline_timing": "pre_fit", "weighting": "rollout/interval/token", "gamma": 1.0}
+    if estimator == "hierarchical_gae_value":
+        return {"estimator": estimator, "granularity": "decision", "state_anchor": config.state_anchor,
+                "heads": ["research", "summary"], "research_lambda": config.gae_lambda,
+                "summary_lambda": config.summary_gae_lambda, "baseline_timing": "pre_fit", "gamma": 1.0,
+                "weighting": "rollout/decision", "encoding": "two_hot", "num_bins": config.num_bins,
+                "reward_profile": config.reward_profile, "support": value_support(config.num_bins, config.reward_profile)}
     return {"estimator": estimator, "baseline_timing": config.baseline_timing,
             "num_bins": config.num_bins, "support": value_support(config.num_bins, config.reward_profile),
             "reward_profile": config.reward_profile,
@@ -141,6 +147,10 @@ def load_advantages(path, samples, behavior_id, value_config, *, estimator="comp
                 or manifest.get("source_critic_identity") != source_identity
                 or manifest.get("method") != frozen["method"]):
             raise ValueError("Frozen advantages belong to a different critic")
+        if estimator == "hierarchical_gae_value":
+            from .hierarchical_value import policy_advantages
+            rows = {tuple(row["key"]): row for row in frozen["rows"]}
+            return {sample_key(s): policy_advantages(s, rows[sample_key(s)]) for s in samples}, body.get("metrics", {})
         return {tuple(row["key"]): row["advantage"] for row in frozen["rows"]}, body.get("metrics", {})
     if estimator != "compaction_mc_value" or value_config.baseline_timing != "post_fit":
         raise ValueError("Post-fit advantages cannot supply pre-fit/GAE training")
@@ -169,8 +179,11 @@ def frozen_target_artifact(samples, values, behavior_id, config, estimator, chai
     from self_summarization_agent.segment_returns import segment_gae
     if len(values) != len(samples):
         raise ValueError("Baseline values do not align with samples")
-    old = {sample_key(s): float(v) for s, v in zip(samples, values)}
-    if estimator == "compaction_gae_value":
+    old = dict(zip(map(sample_key, samples), values, strict=True))
+    if estimator == "hierarchical_gae_value":
+        from .hierarchical_value import hierarchical_rows
+        computed = hierarchical_rows(samples, chains, old, config)
+    elif estimator == "compaction_gae_value":
         computed = segment_gae(chains, old, config.gae_lambda, config.reward_profile)
     else:
         computed = {sample_key(s): {"key": list(sample_key(s)), "value": old[sample_key(s)],
@@ -201,6 +214,12 @@ def validate_frozen_targets(body, samples, behavior_id, config, estimator, *, ch
     keyed = {tuple(row["key"]): row for row in rows}
     if len(keyed) != len(rows):
         raise ValueError("Duplicate frozen target keys")
+    if estimator == "hierarchical_gae_value":
+        from .hierarchical_value import hierarchical_rows
+        expected = hierarchical_rows(samples, chains, {key: row["value"] for key, row in keyed.items()}, config)
+        if keyed != expected:
+            raise ValueError("Frozen hierarchical decision boundaries or returns disagree")
+        return
     validate_advantages(samples, {key: row["advantage"] for key, row in keyed.items()}, config.reward_profile)
     old = {key: row["value"] for key, row in keyed.items()}
     if any(not math.isfinite(v) or not reward_bounds(config.reward_profile)[0] <= v <= 1 for v in old.values()):
@@ -241,7 +260,8 @@ def separate_checkpoint_complete(path, *, expected_id=None):
             bins = method["num_bins"]
             head = json.loads((critic / VALUE_HEAD_MANIFEST_FILENAME).read_text())
             if (method["support"] != value_support(bins, method.get("reward_profile", BINARY_REWARD))
-                    or head != value_head_manifest(head["hidden_size"], bins, method.get("reward_profile", BINARY_REWARD))
+                    or head != value_head_manifest(head["hidden_size"], bins, method.get("reward_profile", BINARY_REWARD),
+                                                   hierarchical=method["estimator"] == "hierarchical_gae_value")
                     or pair.get("method") != method or pair.get("version") != 2):
                 return False
             if pair.get("actor_optimizer") == "persistent" and not (path / "swe_actor_optimizer.json").is_file():

@@ -118,9 +118,9 @@ def prepare_dataset(config, actor, path, allowed_queries):
         extracted = samples_from_rollout_rows([row], expected_checkpoint_id=checkpoint_id, retain_critic_only_states=True,
                                               reward_profile=config.benchmark.reward_profile)
         validate_samples(extracted, config.training.max_sequence_length, config.benchmark.reward_profile)
-        if config.training.advantage_estimator == "token_mc_value":
+        if config.training.advantage_estimator in {"token_mc_value", "hierarchical_gae_value"}:
             from .segment_returns import ordered_rollout_chains
-            ordered_rollout_chains([row], extracted)
+            ordered_rollout_chains([row], extracted, config.benchmark.reward_profile)
         samples.extend(extracted)
     if (len(queries) != settings.task_count
             or any(indices != set(range(settings.samples_per_task)) for indices in queries.values())):
@@ -295,11 +295,12 @@ def fit_pretraining(config, actor, rollout_path, output, allowed_queries, *, res
                            eval_every_n_epochs=0, seed=settings.seed)
     torch.manual_seed(settings.seed)
     random.seed(settings.seed)
+    estimator = config.training.advantage_estimator
+    pretraining_estimator = estimator if estimator in {"token_mc_value", "hierarchical_gae_value"} else "compaction_mc_value"
     critic = (trainer_factory or SeparateValueTrainer)(
         source, actor, value_config, dtype=config.model.dtype, device=device, resume=state is not None,
         activation_checkpointing=config.training.activation_checkpointing,
-        progress_path=str(output / "progress.json"), advantage_estimator=("token_mc_value" if config.training.advantage_estimator == "token_mc_value"
-                             else "compaction_mc_value"))
+        progress_path=str(output / "progress.json"), advantage_estimator=pretraining_estimator)
     if state is not None:
         _restore_rng(Path(source), critic.device)
     token_mode = config.training.advantage_estimator == "token_mc_value"
@@ -310,7 +311,8 @@ def fit_pretraining(config, actor, rollout_path, output, allowed_queries, *, res
 
     def evaluate(epoch, train_metrics=None):
         values, losses = critic.evaluate(validation)
-        metrics = value_diagnostics(validation, values, losses, prefix="validation", reward_profile=value_config.reward_profile)
+        metrics = value_diagnostics(validation, values, losses, prefix="validation", reward_profile=value_config.reward_profile,
+                                    granularity=getattr(critic, "method", {}).get("granularity"))
         if not math.isfinite(metrics["validation/brier_score"]):
             raise ValueError("Nonfinite pretraining validation score")
         baseline_metric = "constant_success_probability" if value_config.reward_profile == BINARY_REWARD else "constant_expected_reward"
@@ -324,6 +326,9 @@ def fit_pretraining(config, actor, rollout_path, output, allowed_queries, *, res
                  "history": [record]}
         _commit_epoch(critic, output, state)
     targets = {sample_key(sample): sample.reward for sample in train}
+    if config.training.advantage_estimator == "hierarchical_gae_value":
+        from .hierarchical_value import decision_spans
+        targets = {sample_key(s): [s.reward] * len(decision_spans(s)) for s in train}
     while state["epoch"] < settings.max_epochs and state["non_improving_epochs"] < settings.patience:
         epoch = state["epoch"] + 1
         _write_training_progress(str(output / "progress.json"), "value_pretraining_fit",

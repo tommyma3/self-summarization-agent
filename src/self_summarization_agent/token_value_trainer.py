@@ -1,4 +1,4 @@
-"""Full-interval causal forward passes for the independent two-bin token critic."""
+"""Batched causal critic passes at sampled tokens or generation boundaries."""
 
 import random
 import time
@@ -7,7 +7,9 @@ from dataclasses import dataclass
 import torch
 
 from .token_value import critic_token_positions, token_diagnostics, validate_token_samples
-from .value_model import expected_binary_value, outcome_log_losses
+from .value_model import expected_categorical_value, outcome_log_losses, two_hot_targets
+from .hierarchical_value import decision_spans, decision_diagnostics
+from .separate_value import sample_key
 
 
 @dataclass
@@ -16,11 +18,13 @@ class PreparedTokens:
     lengths: list
     positions: list
     position_tensors: list
+    summary_masks: list | None = None
 
 
 class TokenValueTrainerMixin:
     def _prepare_tokens(self, samples, max_sequence_length=None, *, require_reference_logprobs=True):
-        validate_token_samples(samples, max_sequence_length, require_reference_logprobs=require_reference_logprobs)
+        validate_token_samples(samples, max_sequence_length, require_reference_logprobs=require_reference_logprobs,
+                               reward_profile=self.config.reward_profile)
         capacity = self.model.config.max_position_embeddings
         vocab = self.model.get_input_embeddings().num_embeddings
         if any(
@@ -31,12 +35,24 @@ class TokenValueTrainerMixin:
             raise ValueError(
                 "Full token interval exceeds critic capacity or vocabulary; never truncate"
             )
-        positions = [critic_token_positions(s) for s in samples]
+        summary_masks = None
+        if self.hierarchical:
+            decisions = [decision_spans(s) for s in samples]
+            positions = [[start - 1 for start, _, _ in spans] for spans in decisions]
+            summary_masks = [torch.tensor([kind == "summary" for _, _, kind in spans]) for spans in decisions]
+            # The last committed prompt may have a zero-token malformed completion.
+            prefixes = [s.collection_full_token_ids[:p[-1] + 1] for s, p in zip(samples, positions)]
+            if any(len(prefix) > capacity for prefix in prefixes):
+                raise ValueError("Decision prompt exceeds critic capacity")
+        else:
+            positions = [critic_token_positions(s) for s in samples]
+            prefixes = [s.input_ids for s in samples]
         return PreparedTokens(
-            [torch.tensor(s.input_ids, dtype=torch.long) for s in samples],
-            [len(s.input_ids) for s in samples],
+            [torch.tensor(ids, dtype=torch.long) for ids in prefixes],
+            [len(ids) for ids in prefixes],
             positions,
             [torch.tensor(p, dtype=torch.long) for p in positions],
+            summary_masks,
         )
 
     def _token_logits(self, prepared, indices):
@@ -54,7 +70,11 @@ class TokenValueTrainerMixin:
         sampled_positions = self._to_device(torch.nn.utils.rnn.pad_sequence(
             [prepared.position_tensors[i] for i in indices], batch_first=True,
         ))
-        logits = self._value_forward(ids, lengths, sampled_positions)
+        if prepared.summary_masks is None:
+            logits = self._value_forward(ids, lengths, sampled_positions)
+        else:
+            masks = torch.nn.utils.rnn.pad_sequence([prepared.summary_masks[i] for i in indices], batch_first=True)
+            logits = self._value_forward(ids, lengths, sampled_positions, self._to_device(masks))
         return [logits[row, :len(prepared.positions[i])] for row, i in enumerate(indices)]
 
     def evaluate_tokens(self, samples, *, require_reference_logprobs=True):
@@ -80,8 +100,8 @@ class TokenValueTrainerMixin:
                                    device=self.device, dtype=torch.float32)
                         for i, chunk in zip(indices, chunks)
                     ])
-                    batch_values = expected_binary_value(logits).cpu().tolist()
-                    batch_losses = outcome_log_losses(logits, rewards).cpu().tolist()
+                    batch_values = expected_categorical_value(logits, self.config.reward_profile).cpu().tolist()
+                    batch_losses = outcome_log_losses(logits, rewards, self.config.reward_profile).cpu().tolist()
                     offset = 0
                     for i, chunk in zip(indices, chunks):
                         end = offset + len(chunk)
@@ -93,15 +113,38 @@ class TokenValueTrainerMixin:
             self.head.train(modes[1])
         return values, losses
 
-    def fit_tokens(self, samples, *, max_sequence_length=None):
+    def sparse_diagnostics(self, samples, values, losses, *, prefix, detailed=True):
+        if self.hierarchical:
+            return decision_diagnostics(samples, values, losses, prefix=prefix, detailed=detailed,
+                                        reward_profile=self.config.reward_profile)
+        return token_diagnostics(samples, values, losses, prefix=prefix, detailed=detailed)
+
+    def fit_tokens(self, samples, *, max_sequence_length=None, decision_targets=None):
         started = time.monotonic()
         prepared = self._prepare_tokens(samples, max_sequence_length)
+        targets = None
+        if self.hierarchical:
+            if decision_targets is None or set(decision_targets) != {sample_key(s) for s in samples}:
+                raise ValueError("Missing frozen generation targets")
+            targets = []
+            for s, positions in zip(samples, prepared.positions):
+                values = decision_targets[sample_key(s)]
+                if len(values) != len(positions):
+                    raise ValueError("Frozen targets must cover every decision")
+                targets.append(two_hot_targets(torch.tensor(values), self.config.num_bins, self.config.reward_profile))
         prepare_seconds = time.monotonic() - started
         rollouts = {}
         for i, s in enumerate(samples):
             if prepared.positions[i]:
                 rollouts.setdefault(s.rollout_id, []).append(i)
         keys = list(rollouts)
+        # Give every rollout equal mass. The hierarchy averages decisions across
+        # the entire rollout, while token MC first gives each interval equal mass.
+        interval_weights = {}
+        for indices in rollouts.values():
+            counts = [len(prepared.positions[i]) if self.hierarchical else 1 for i in indices]
+            total_count = sum(counts)
+            interval_weights.update((i, count / total_count) for i, count in zip(indices, counts))
         initial = self.update_count
         padded = 0
         mass = 0.0
@@ -112,7 +155,7 @@ class TokenValueTrainerMixin:
         if self.config.eval_before_fit:
             before, before_losses = self._evaluate_tokens(samples, prepared)
             metrics.update(
-                token_diagnostics(
+                self.sparse_diagnostics(
                     samples,
                     before,
                     before_losses,
@@ -130,7 +173,7 @@ class TokenValueTrainerMixin:
             for start in range(0, len(keys), self.config.rollout_minibatch_size):
                 selected = keys[start : start + self.config.rollout_minibatch_size]
                 weights = {
-                    i: 1 / (len(selected) * len(rollouts[r]))
+                    i: interval_weights[i] / len(selected)
                     for r in selected
                     for i in rollouts[r]
                 }
@@ -140,13 +183,18 @@ class TokenValueTrainerMixin:
                 ):
                     logits = self._token_logits(prepared, indices)
                     counts = [len(chunk) for chunk in logits]
-                    rewards = self._to_device(torch.tensor([
-                        samples[i].reward for i in indices
-                    ])).repeat_interleave(torch.tensor(counts, device=self.device), output_size=sum(counts))
+                    combined = torch.cat(logits).float()
+                    if targets is None:
+                        rewards = self._to_device(torch.tensor([samples[i].reward for i in indices])).repeat_interleave(
+                            torch.tensor(counts, device=self.device), output_size=sum(counts))
+                        losses = outcome_log_losses(combined, rewards)
+                    else:
+                        labels = self._to_device(torch.cat([targets[i] for i in indices]))
+                        losses = torch.nn.functional.cross_entropy(combined, labels, reduction="none")
                     token_weights = self._to_device(torch.tensor([
                         weights[i] / count for i, count in zip(indices, counts)
                     ])).repeat_interleave(torch.tensor(counts, device=self.device), output_size=sum(counts))
-                    loss = (outcome_log_losses(torch.cat(logits), rewards) * token_weights).sum()
+                    loss = (losses * token_weights).sum()
                     total += loss.detach() * len(selected)
                     mass += sum(weights[i] for i in indices)
                     loss.backward()
@@ -174,7 +222,7 @@ class TokenValueTrainerMixin:
                     samples, prepared
                 )
                 metrics.update(
-                    token_diagnostics(
+                    self.sparse_diagnostics(
                         samples,
                         intermediate,
                         intermediate_losses,
@@ -189,7 +237,7 @@ class TokenValueTrainerMixin:
         evaluation_seconds = time.monotonic() - evaluation_started
         elapsed = time.monotonic() - started
         metrics.update(
-            token_diagnostics(
+            self.sparse_diagnostics(
                 samples,
                 values,
                 losses,
@@ -218,7 +266,7 @@ class TokenValueTrainerMixin:
                 )
                 * self.config.fitting_epochs
                 / max(elapsed, 1e-9),
-                "value/tokens_per_second": sum(map(len, values))
+                ("value/decisions_per_second" if self.hierarchical else "value/tokens_per_second"): sum(map(len, values))
                 * self.config.fitting_epochs
                 / max(elapsed, 1e-9),
                 "value/peak_memory_bytes": torch.cuda.max_memory_allocated(self.device)

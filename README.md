@@ -667,6 +667,31 @@ use their explicit mask. To fit on one GPU, add `--set 'training.value.gpu_ids=[
 To compare one GPU with the configured set on saved data, use
 `scripts/benchmark_separate_value.py` with this preset and all four GPUs visible.
 
+Two-head critic for research and summary turns
+---------------------------------------------
+
+The `hierarchical_gae_value` estimator scores the exact prompt before each
+assistant generation. One categorical head evaluates tool and answer turns.
+The other evaluates summary requests. Both predict the final verifier reward.
+Research targets follow successive turns (`training.value.gae_lambda=0.90`),
+including the summary head at a compaction boundary. Summary targets follow
+successive summary requests (`training.value.summary_gae_lambda=1.00` gives
+Monte Carlo). Both sets of values are frozen before fitting the current batch.
+PPO assigns each advantage only to eligible sampled tokens of that generation.
+The critic also fits masked forced answers and malformed generations. Its loss
+averages decisions within each rollout and gives each rollout equal weight.
+
+For a fresh run, initialize the run root’s `latest` pointer to the base actor
+as in the voluntary-stopping runs above.
+
+```bash
+scripts/train_iterations.sh --iterations 10 --config configs/train/native_hierarchical_gae_voluntary_stopping.yaml \
+  --latest-root artifacts/train/native-hierarchical-gae-voluntary-stopping
+```
+
+For the all-Monte-Carlo comparison, add `--set training.value.gae_lambda=1.0`
+and use a separate training root.
+
 Token Monte Carlo critic for BrowseComp-Plus
 -------------------------------------------
 
