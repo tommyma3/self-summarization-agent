@@ -681,6 +681,11 @@ PPO assigns each advantage only to eligible sampled tokens of that generation.
 The critic also fits masked forced answers and malformed generations. Its loss
 averages decisions within each rollout and gives each rollout equal weight.
 
+The hierarchical critic batches decision prefixes across GPUs for both fitting
+and evaluation. Prefixes longer than `max_prefix_tokens_per_batch` run one per
+GPU. For Qwen3.5, all decision anchors precede the right padding, so both heads
+can use the backbone's causal attention without a separate padding mask.
+
 For a fresh run, initialize the run root’s `latest` pointer to the base actor
 as in the voluntary-stopping runs above.
 

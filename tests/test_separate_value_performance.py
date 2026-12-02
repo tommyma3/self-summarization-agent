@@ -1,5 +1,6 @@
 from copy import deepcopy
 from dataclasses import replace
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -24,6 +25,22 @@ def test_segment_microbatch_budget_is_per_replica(tiny):
     prepared.lengths = [2, 2, 2, 2, 2, 3, 3, 5, 5]
     batches = list(trainer._batches(prepared, range(9), 3))
     assert batches == [[0, 1, 2, 3], [4, 5], [6], [7], [8]]
+
+
+def test_hierarchical_long_prefixes_run_one_per_replica(tiny):
+    from self_summarization_agent.config import HierarchicalValueConfig
+    from self_summarization_agent.separate_value_trainer import SeparateValueTrainer
+
+    path, _, _ = tiny
+    config = HierarchicalValueConfig(enabled=True, architecture="separate", model_path=str(path),
+                                     max_prefix_tokens_per_batch=4)
+    trainer = SeparateValueTrainer(path, path, config, dtype="float32", device="cpu",
+                                  advantage_estimator="hierarchical_gae_value")
+    trainer._value_devices = [0, 1]
+    prepared = SimpleNamespace(lengths=[2, 2, 3, 5, 6, 7])
+    assert list(trainer._batches(prepared, range(6), 2)) == [[0, 1], [2], [3, 4], [5]]
+    trainer._value_devices = [0]
+    assert list(trainer._batches(prepared, range(6), 2)) == [[0, 1], [2], [3], [4], [5]]
 
 
 def test_concurrent_fla_dispatch_preserves_kernel_arguments():
@@ -55,9 +72,11 @@ def test_concurrent_fla_dispatch_preserves_kernel_arguments():
 @pytest.mark.skipif(not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(including_emulation=False),
                     reason="requires CUDA bf16 Qwen kernels")
 @torch.random.fork_rng(devices=[0])
-def test_qwen_causal_prefix_matches_masked_logits_and_gradients():
+@pytest.mark.parametrize("estimator", ["compaction_gae_value", "hierarchical_gae_value"])
+def test_qwen_causal_prefix_matches_masked_logits_and_gradients(estimator):
     from transformers import Qwen3_5TextConfig, Qwen3_5TextModel
     from self_summarization_agent.separate_value_trainer import SeparateValueForward
+    from self_summarization_agent.value_model import CompactionValueHead
 
     torch.random.default_generator.manual_seed(0)
     torch.cuda.manual_seed(0)
@@ -66,12 +85,17 @@ def test_qwen_causal_prefix_matches_masked_logits_and_gradients():
         linear_num_key_heads=2, linear_num_value_heads=2, linear_key_head_dim=32, linear_value_head_dim=32,
         layer_types=["linear_attention", "full_attention"])
     model = Qwen3_5TextModel(config).to(device="cuda", dtype=torch.bfloat16)
-    head = torch.nn.Linear(64, 51, device="cuda", dtype=torch.bfloat16)
-    forward = SeparateValueForward(model, head, "compaction_gae_value")
+    hierarchical = estimator == "hierarchical_gae_value"
+    head = CompactionValueHead(64, num_bins=51, zero_initialize=False, hierarchical=hierarchical)
+    head.to(device="cuda", dtype=torch.bfloat16)
+    forward = SeparateValueForward(model, head, estimator)
     ids = torch.randint(32, (3, 128), device="cuda")
     lengths = torch.tensor([1, 53, 128], device="cuda")
-    expected = SeparateValueForward(model, head, "compaction_mc_value")(ids, lengths)
-    actual = forward(ids, lengths)
+    anchors = torch.tensor([[0, 0], [13, 52], [2, 127]], device="cuda")
+    roles = torch.tensor([[False, False], [False, True], [False, True]], device="cuda")
+    args = (ids, lengths, anchors, roles) if hierarchical else (ids, lengths)
+    expected = SeparateValueForward(model, head, "compaction_mc_value")(*args)
+    actual = forward(*args)
     torch.testing.assert_close(actual, expected, atol=0.015, rtol=0.02)
     parameters = tuple(forward.parameters())
     gradient = torch.randn_like(actual)

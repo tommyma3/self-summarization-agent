@@ -64,7 +64,11 @@ class SeparateValueForward(torch.nn.Module):
     def __init__(self, model, head, estimator):
         super().__init__()
         self.model, self.head = model, head
-        self.use_causal_mask_only = estimator == "compaction_gae_value" and model.config.model_type == "qwen3_5_text"
+        # All selected states precede any right padding, including intermediate
+        # decision anchors. Qwen can use its causal attention fast path.
+        self.use_causal_mask_only = model.config.model_type == "qwen3_5_text" and estimator in {
+            "compaction_gae_value", "hierarchical_gae_value",
+        }
 
     def forward(self, ids, lengths, sampled_positions=None, summary_mask=None):
         positions = torch.arange(ids.shape[1], device=ids.device)[None, :].expand_as(ids)
@@ -217,11 +221,15 @@ class SeparateValueTrainer(TokenValueTrainerMixin):
         for index in indices:
             length = prepared.lengths[index]
             shard_rows = len(batch) // replicas + 1
-            if batch and (shard_rows > batch_size or
-                          (budget is not None and max(longest, length) * shard_rows > budget)):
+            row_limit = batch_size
+            if budget is not None:
+                row_limit = min(row_limit, budget // max(longest, length))
+                # Oversized decision prefixes can run together, one per GPU.
+                if self.hierarchical and longest > budget and length > budget:
+                    row_limit = 1
+            if batch and shard_rows > row_limit:
                 yield batch
                 batch, longest = [], 0
-            # A valid prefix larger than the batching budget runs alone, never truncated.
             batch.append(index)
             longest = max(longest, length)
         if batch:
