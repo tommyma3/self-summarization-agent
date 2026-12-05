@@ -968,12 +968,12 @@ def run_training_iteration(
         from self_summarization_agent.separate_value import validate_resume_checkpoint
         resumed = validate_resume_checkpoint(current.path)
         if resumed:
-            from .separate_value import CRITIC_DIR, CRITIC_MANIFEST, method_spec
+            from .separate_value import CRITIC_DIR, CRITIC_MANIFEST, method_spec, compatible_critic_weights
             manifest = json.loads((current.path / CRITIC_DIR / CRITIC_MANIFEST).read_text())
             saved_estimator = manifest.get("method", {}).get("estimator", "compaction_mc_value")
             methods = {saved_estimator, config.training.advantage_estimator}
-            if methods.intersection({"token_mc_value", "hierarchical_gae_value"}) and (
-                manifest.get("method") != method_spec(config.training.value, config.training.advantage_estimator)
+            if methods.intersection({"token_mc_value", "hierarchical_gae_value"}) and not compatible_critic_weights(
+                manifest.get("method"), method_spec(config.training.value, config.training.advantage_estimator)
             ):
                 raise ValueError("Cannot resume across token/interval critic methods; start a fresh experiment")
     migrate_compaction_value_head_sidecar(current.path)

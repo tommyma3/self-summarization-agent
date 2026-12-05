@@ -15,7 +15,7 @@ from self_summarization_agent.separate_value import (
 )
 from self_summarization_agent.separate_value_trainer import SeparateValueTrainer
 from self_summarization_agent.value_model import (
-    CompactionValueHead, expected_categorical_value, two_hot_targets, value_support,
+    CompactionValueHead, expected_categorical_value, nearest_bin_indices,
     outcome_log_losses, save_value_head, load_value_head,
 )
 
@@ -102,34 +102,40 @@ def test_chain_validation_fails_closed(fault):
         ordered_rollout_chains(rows, data)
 
 
-@pytest.mark.parametrize("bins", [2, 51, 201])
-def test_categorical_targets_preserve_mean_and_gradients(bins, tmp_path):
-    targets = torch.tensor([0., 0.135, 0.5, 0.675, 1.], requires_grad=True)
-    encoded = two_hot_targets(targets, bins)
-    support = torch.tensor(value_support(bins))
-    torch.testing.assert_close(encoded.sum(-1), torch.ones(5))
-    torch.testing.assert_close((encoded * support).sum(-1), targets, atol=2e-7, rtol=1e-6)
-    assert not encoded.requires_grad
-    assert (encoded > 0).sum(-1).max() <= 2
+@pytest.mark.parametrize("bins, expected", [
+    (2, [0, 0, 0, 1, 1, 1, 1]),
+    (51, [0, 1, 25, 25, 27, 43, 50]),
+    (201, [0, 2, 100, 100, 106, 173, 200]),
+])
+def test_categorical_targets_select_nearest_class_and_backpropagate(bins, expected, tmp_path):
+    targets = torch.tensor([0., .01, .499, .5, .53, .865, 1.], requires_grad=True)
+    encoded = nearest_bin_indices(targets, bins)
+    assert encoded.dtype == torch.long
+    assert encoded.tolist() == expected
     head = CompactionValueHead(3, num_bins=bins)
-    logits = head(torch.ones(5, 3))
+    logits = head(torch.ones(len(targets), 3))
     torch.nn.functional.cross_entropy(logits, encoded).backward()
     assert torch.isfinite(head.projection.weight.grad).all()
     assert targets.grad is None
-    save_value_head(head, tmp_path)
+    save_value_head(head, tmp_path, target_encoding="nearest_bin")
     loaded, found = load_value_head(tmp_path, hidden_size=3, num_bins=bins, zero_initialize=True)
     assert found
-    torch.testing.assert_close(loaded(torch.ones(5, 3)), logits)
+    torch.testing.assert_close(loaded(torch.ones(len(targets), 3)), logits)
     with pytest.raises(ValueError, match="manifest"):
         load_value_head(tmp_path, hidden_size=3, num_bins=bins + 1, zero_initialize=True)
-    if bins == 2:
-        torch.testing.assert_close(encoded[:, 1], targets)
+
+
+def test_targets_on_either_side_of_a_midpoint():
+    midpoint = torch.tensor(0.53)
+    below = torch.nextafter(midpoint, torch.tensor(0.0))
+    above = torch.nextafter(midpoint, torch.tensor(1.0))
+    assert nearest_bin_indices(torch.stack([below, midpoint, above]), 51).tolist() == [26, 27, 27]
 
 
 @pytest.mark.parametrize("target", [float("nan"), float("inf"), 1.1, -0.1])
 def test_bad_categorical_target_rejected(target):
     with pytest.raises(ValueError, match="finite"):
-        two_hot_targets(torch.tensor([target]), 51)
+        nearest_bin_indices(torch.tensor([target]), 51)
 
 
 def test_categorical_outcome_loss_is_binary_mean_loss():

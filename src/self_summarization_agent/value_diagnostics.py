@@ -4,8 +4,10 @@ from __future__ import annotations
 import math
 from typing import Any, Sequence
 
+import torch
+
 from .rewards import BINARY_REWARD, reward_bounds, rollout_reward_values
-from self_summarization_agent.value_model import normalized_value_evaluation_loss, rollout_value_weights
+from self_summarization_agent.value_model import nearest_bin_indices, normalized_value_evaluation_loss, rollout_value_weights
 
 
 def prediction_metrics(
@@ -149,11 +151,8 @@ def frozen_target_diagnostics(samples, rows, chains, num_bins, reward_profile=BI
         metrics[f"{prefix}/target_mc_mae"] = sum(
             w * abs(keyed[sample_key(s)]["target"] - s.reward) for s, w in zip(selected, weights))
         occupancy = [0.0] * num_bins
-        for sample, weight in zip(selected, weights):
-            position = keyed[sample_key(sample)]["target"] * (num_bins - 1)
-            lower = min(num_bins - 1, max(0, int(position)))
-            fraction = position - lower
-            occupancy[lower] += weight * (1 - fraction)
-            occupancy[min(lower + 1, num_bins - 1)] += weight * fraction
+        targets = torch.tensor([keyed[sample_key(s)]["target"] for s in selected], dtype=torch.float64)
+        for index, weight in zip(nearest_bin_indices(targets, num_bins, reward_profile).tolist(), weights):
+            occupancy[index] += weight
         metrics[f"{prefix}/target_bin_mass"] = occupancy
     return metrics

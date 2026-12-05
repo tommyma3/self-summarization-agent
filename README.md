@@ -330,9 +330,9 @@ bin supports, evaluated at the exact first-generation prompt boundary.
 
 Each iteration first evaluates the carried critic, then freezes segment GAE
 advantages and targets `y = V_old + A` in `frozen_value_targets.json`. Critic
-training uses cross-entropy against targets interpolated between the two
-neighboring supports. The actor subsequently uses the original frozen
-advantages for every PPO epoch. Fitted predictions are diagnostics and supply
+training uses cross-entropy with the nearest value bin as the class label.
+A target halfway between two bins rounds to the higher bin. The actor uses
+the original frozen advantages for every PPO epoch. Fitted predictions are diagnostics and supply
 the next iteration's critic. No reward KL or step costs are added.
 
 Successful compaction bootstraps from the successor's wrapped-summary prefix;
@@ -677,7 +677,10 @@ Research targets follow successive turns (`training.value.gae_lambda=0.90`),
 including the summary head at a compaction boundary. Summary targets follow
 successive summary requests (`training.value.summary_gae_lambda=1.00` gives
 Monte Carlo). Both sets of values are frozen before fitting the current batch.
-PPO assigns each advantage only to eligible sampled tokens of that generation.
+Both heads train with nearest-bin cross-entropy on the 51-point support. For
+example, a return of 0.865 selects bin 43 (value 0.86), and its loss is
+`-log p[43]`. PPO computes each advantage from the unrounded return and
+assigns it to the eligible sampled tokens of that generation.
 The critic also fits masked forced answers and malformed generations. Its loss
 averages decisions within each rollout and gives each rollout equal weight.
 

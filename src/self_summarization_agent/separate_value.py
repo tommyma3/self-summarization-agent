@@ -35,13 +35,21 @@ def method_spec(config, estimator="compaction_mc_value"):
         return {"estimator": estimator, "granularity": "decision", "state_anchor": config.state_anchor,
                 "heads": ["research", "summary"], "research_lambda": config.gae_lambda,
                 "summary_lambda": config.summary_gae_lambda, "baseline_timing": "pre_fit", "gamma": 1.0,
-                "weighting": "rollout/decision", "encoding": "two_hot", "num_bins": config.num_bins,
+                "weighting": "rollout/decision", "encoding": "nearest_bin", "num_bins": config.num_bins,
                 "reward_profile": config.reward_profile, "support": value_support(config.num_bins, config.reward_profile)}
+    uses_bin_labels = config.separate and estimator in {"compaction_gae_value", "compaction_mc_value"}
     return {"estimator": estimator, "baseline_timing": config.baseline_timing,
             "num_bins": config.num_bins, "support": value_support(config.num_bins, config.reward_profile),
             "reward_profile": config.reward_profile,
-            "encoding": "two_hot", "gamma": 1.0,
+            "encoding": "nearest_bin" if uses_bin_labels else "two_hot", "gamma": 1.0,
             "lambda": config.gae_lambda if estimator == "compaction_gae_value" else 1.0}
+
+
+def compatible_critic_weights(saved, expected):
+    """Earlier two-hot fits have the same backbone, heads, and value readout."""
+    return saved == expected or (
+        expected.get("encoding") == "nearest_bin" and saved == {**expected, "encoding": "two_hot"}
+    )
 
 
 def source_critic_identity(source, *, resume):
@@ -170,6 +178,8 @@ def load_advantages(path, samples, behavior_id, value_config, *, estimator="comp
             raise ValueError("Invalid fitted value/advantage relationship")
     critic = Path(path).parent / CRITIC_DIR
     manifest = json.loads((critic / CRITIC_MANIFEST).read_text())
+    if manifest.get("version") == 2 and manifest.get("method") != method_spec(value_config, estimator):
+        raise ValueError("Fitted advantages use a different critic training method")
     if body.get("critic_identity") != manifest.get("identity"):
         raise ValueError("Fitted advantages belong to a different critic")
     return result, body.get("metrics", {})
@@ -260,8 +270,10 @@ def separate_checkpoint_complete(path, *, expected_id=None):
             bins = method["num_bins"]
             head = json.loads((critic / VALUE_HEAD_MANIFEST_FILENAME).read_text())
             if (method["support"] != value_support(bins, method.get("reward_profile", BINARY_REWARD))
+                    or method.get("encoding", "two_hot") not in ("nearest_bin", "two_hot")
                     or head != value_head_manifest(head["hidden_size"], bins, method.get("reward_profile", BINARY_REWARD),
-                                                   hierarchical=method["estimator"] == "hierarchical_gae_value")
+                                                   hierarchical=method["estimator"] == "hierarchical_gae_value",
+                                                   target_encoding=method.get("encoding", "two_hot"))
                     or pair.get("method") != method or pair.get("version") != 2):
                 return False
             if pair.get("actor_optimizer") == "persistent" and not (path / "swe_actor_optimizer.json").is_file():

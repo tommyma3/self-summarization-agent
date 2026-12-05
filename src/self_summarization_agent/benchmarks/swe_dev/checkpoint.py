@@ -7,7 +7,7 @@ from .dataset import benchmark_identity
 from ...collection_contract import equivalent_initial_templates
 from ...chat_template import load_chat_template
 from ...config import resolved_rollout_sampling_profile, runtime_config_identity
-from ...separate_value import digest, method_spec, atomic_json
+from ...separate_value import digest, method_spec, compatible_critic_weights, atomic_json
 
 CONTRACT_FILE = "swe_training_contract.json"
 
@@ -35,6 +35,8 @@ def validate_checkpoint(path, config):
         expected = training_contract(config)
         if isinstance(previous, dict) and equivalent_initial_templates(expected["template"], previous.get("template")):
             expected["template"] = previous["template"]
+        if isinstance(previous, dict) and compatible_critic_weights(previous.get("method"), expected["method"]):
+            expected["method"] = previous["method"]
         if previous != expected:
             raise ValueError("SWE checkpoint reward/method/task/runtime contract changed")
         marker = path / "swe_actor_optimizer.json"

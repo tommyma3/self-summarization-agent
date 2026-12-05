@@ -14,7 +14,7 @@ from self_summarization_agent.benchmarks.terminal_bench.verification import appl
 from self_summarization_agent.benchmarks.swe_dev.selection import select_training_rows, validate_attempt_keys
 from self_summarization_agent.cache_step import run_cache_step
 from self_summarization_agent.value_model import (expected_binary_value, expected_categorical_value,
-    reward_class_indices, two_hot_targets, value_support, CompactionValueHead, save_value_head, load_value_head)
+    reward_class_indices, nearest_bin_indices, value_support, CompactionValueHead, save_value_head, load_value_head)
 from self_summarization_agent.value_diagnostics import prediction_metrics
 from self_summarization_agent.segment_returns import segment_gae
 from self_summarization_agent.iteration_launcher import _has_complete_raw_rollouts
@@ -93,8 +93,8 @@ def test_binary_support_diagnostics_and_default_resume(tmp_path):
     assert reward_class_indices(torch.tensor([0., 1.]), profile).tolist() == [0, 1]
     with pytest.raises(ValueError): reward_class_indices(torch.tensor([-1., 1.]), profile)
     assert value_support(51, profile)[0] == 0 and value_support(51, profile)[-1] == 1
-    targets = two_hot_targets(torch.tensor([0., .31, 1.]), 51, profile)
-    torch.testing.assert_close(targets @ torch.tensor(value_support(51, profile)), torch.tensor([0., .31, 1.]))
+    targets = nearest_bin_indices(torch.tensor([0., .31, 1.]), 51, profile)
+    assert targets.tolist() == [0, 16, 50]
     assert expected_categorical_value(torch.zeros(1, 51), profile).item() == pytest.approx(.5)
     metrics = prediction_metrics([0., 1.], [.5, .5], [.693, .693], ["a", "b"], reward_profile=profile)
     assert metrics["brier_score"] == .25 and metrics["classification_accuracy"] == .5

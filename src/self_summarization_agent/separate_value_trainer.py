@@ -16,11 +16,11 @@ import torch
 from transformers import AutoConfig, AutoModel, AutoTokenizer
 
 from self_summarization_agent.separate_value import (
-    CRITIC_MANIFEST, CRITIC_STATE, atomic_json, digest, validate_samples, sample_key, method_spec,
+    CRITIC_MANIFEST, CRITIC_STATE, atomic_json, digest, validate_samples, sample_key, method_spec, compatible_critic_weights,
 )
 from self_summarization_agent.value_model import (
     expected_categorical_value, load_value_head, model_hidden_size,
-    two_hot_targets, outcome_log_losses, save_value_head,
+    nearest_bin_indices, outcome_log_losses, save_value_head,
 )
 from self_summarization_agent.value_diagnostics import value_diagnostics
 from self_summarization_agent.trainer import _write_training_progress
@@ -103,11 +103,11 @@ class SeparateValueTrainer(TokenValueTrainerMixin):
         self.source = str(source)
         if advantage_estimator in {"hierarchical_gae_value", "token_mc_value"} and (Path(source) / CRITIC_MANIFEST).exists():
             initializer = json.loads((Path(source) / CRITIC_MANIFEST).read_text())
-            if initializer.get("method") != self.method:
+            if not compatible_critic_weights(initializer.get("method"), self.method):
                 raise ValueError("Critic initializer has a different method/granularity")
         if resume:
             manifest = json.loads((Path(source) / CRITIC_MANIFEST).read_text())
-            if manifest.get("method") != self.method:
+            if not compatible_critic_weights(manifest.get("method"), self.method):
                 raise ValueError("Critic method/support changed during resume; start a fresh experiment")
         self.tokenizer = AutoTokenizer.from_pretrained(source, trust_remote_code=False)
         actor_tokenizer = AutoTokenizer.from_pretrained(actor_path, trust_remote_code=False)
@@ -207,9 +207,9 @@ class SeparateValueTrainer(TokenValueTrainerMixin):
         if scalar_targets is not None and set(scalar_targets) != {sample_key(s) for s in samples}:
             raise ValueError("Fixed value targets must cover exactly the interval keys")
         targets = (rewards if scalar_targets is None else
-                   torch.tensor([scalar_targets[sample_key(s)] for s in samples], dtype=torch.float32))
+                   torch.tensor([scalar_targets[sample_key(s)] for s in samples], dtype=torch.float64))
         return _PreparedPrefixes([torch.tensor(p, dtype=torch.long) for p in prefixes],
-            [len(p) for p in prefixes], two_hot_targets(targets, self.config.num_bins, self.config.reward_profile), rewards)
+            [len(p) for p in prefixes], nearest_bin_indices(targets, self.config.num_bins, self.config.reward_profile), rewards)
 
     def _batches(self, prepared, indices, batch_size):
         indices = list(indices)
@@ -351,8 +351,8 @@ class SeparateValueTrainer(TokenValueTrainerMixin):
                 if segment_critic:
                     returns = segment_gae(chains, dict(zip(map(sample_key, samples), epoch_values)),
                                           self.config.gae_lambda, self.config.reward_profile)
-                    targets = torch.tensor([returns[sample_key(s)]["target"] for s in samples], dtype=torch.float32)
-                    prepared.targets = two_hot_targets(targets, self.config.num_bins, self.config.reward_profile)
+                    targets = torch.tensor([returns[sample_key(s)]["target"] for s in samples], dtype=torch.float64)
+                    prepared.targets = nearest_bin_indices(targets, self.config.num_bins, self.config.reward_profile)
             random.Random(self.config.seed + self.update_count + epoch).shuffle(keys)
             self.model.train()
             self.head.train()
@@ -425,7 +425,7 @@ class SeparateValueTrainer(TokenValueTrainerMixin):
         path.mkdir(parents=True, exist_ok=True)
         self.model.save_pretrained(path)
         self.tokenizer.save_pretrained(path)
-        save_value_head(self.head, path)
+        save_value_head(self.head, path, target_encoding=self.method.get("encoding", "two_hot"))
         torch.save({"version": 1, "optimizer": self.optimizer.state_dict(),
                     "update_count": self.update_count}, path / CRITIC_STATE)
         identity = uuid.uuid4().hex

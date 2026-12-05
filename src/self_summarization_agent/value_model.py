@@ -43,21 +43,18 @@ def expected_categorical_value(logits: torch.Tensor, reward_profile=BINARY_REWAR
     return (logits.float().softmax(-1) * support).sum(-1).clamp(0, 1)
 
 
-def two_hot_targets(targets: torch.Tensor, num_bins: int, reward_profile=BINARY_REWARD) -> torch.Tensor:
-    """Detached interpolation on [0, 1] with tolerance for roundoff."""
+def nearest_bin_indices(targets: torch.Tensor, num_bins: int, reward_profile=BINARY_REWARD) -> torch.Tensor:
+    """Return integer class labels on the uniform support. Midpoints round up."""
     value_support(num_bins, reward_profile)
     low, high = reward_bounds(reward_profile)
-    targets = targets.detach().float()
+    targets = targets.detach()
+    if targets.dtype != torch.float64:
+        targets = targets.float()
     if not bool(torch.isfinite(targets).all()) or bool(((targets < low - 1e-6) | (targets > high + 1e-6)).any()):
         raise ValueError("Value targets must be finite and within configured support")
-    positions = targets.clamp(low, high) * (num_bins - 1)
-    lower = positions.floor().long()
-    upper = (lower + 1).clamp(max=num_bins - 1)
-    fraction = positions - lower
-    result = targets.new_zeros((*targets.shape, num_bins))
-    result.scatter_add_(-1, lower.unsqueeze(-1), (1 - fraction).unsqueeze(-1))
-    result.scatter_add_(-1, upper.unsqueeze(-1), fraction.unsqueeze(-1))
-    return result
+    # Compare in return space so rounding a scaled midpoint cannot send it to the lower bin.
+    boundaries = (torch.arange(num_bins - 1, dtype=targets.dtype, device=targets.device) + 0.5) / (num_bins - 1)
+    return torch.bucketize(targets.contiguous(), boundaries, right=True)
 
 
 def outcome_log_losses(logits: torch.Tensor, rewards: torch.Tensor, reward_profile=BINARY_REWARD) -> torch.Tensor:
@@ -78,11 +75,12 @@ def outcome_log_losses(logits: torch.Tensor, rewards: torch.Tensor, reward_profi
     return (-torch.where(targets.bool(), positive, negative)).clamp_min(0)
 
 
-def value_head_manifest(hidden_size: int, num_bins: int, reward_profile=BINARY_REWARD, *, hierarchical=False) -> dict:
+def value_head_manifest(hidden_size: int, num_bins: int, reward_profile=BINARY_REWARD, *,
+                        hierarchical=False, target_encoding="two_hot") -> dict:
     return {**({"heads": ["research", "summary"]} if hierarchical else {}),
             "version": VALUE_HEAD_VERSION, "hidden_size": hidden_size, "num_bins": num_bins,
             "reward_profile": reward_profile, "support": value_support(num_bins, reward_profile),
-            "target_encoding": "two_hot"}
+            "target_encoding": target_encoding}
 
 
 def rollout_value_weights(rollout_ids: list[str]) -> list[float]:
@@ -188,7 +186,7 @@ def state_hidden_states(hidden_states: torch.Tensor, state_prefix_lengths: torch
     return hidden_states[rows, indices]
 
 
-def save_value_head(head: CompactionValueHead, checkpoint_path: str | Path) -> None:
+def save_value_head(head: CompactionValueHead, checkpoint_path: str | Path, *, target_encoding="two_hot") -> None:
     path = Path(checkpoint_path)
     weights_path = path / VALUE_HEAD_FILENAME
     manifest_path = path / VALUE_HEAD_MANIFEST_FILENAME
@@ -200,7 +198,7 @@ def save_value_head(head: CompactionValueHead, checkpoint_path: str | Path) -> N
     manifest_path.write_text(
         json.dumps(
             value_head_manifest(head.projection.in_features, head.projection.out_features, head.reward_profile,
-                                hierarchical=head.summary_projection is not None),
+                                hierarchical=head.summary_projection is not None, target_encoding=target_encoding),
             indent=2,
             sort_keys=True,
         )
@@ -238,7 +236,10 @@ def load_value_head(
     if not weights_path.exists() or not manifest_path.exists():
         raise ValueError(f"Incomplete compaction value-head checkpoint in {path}")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
-    if manifest != value_head_manifest(hidden_size, num_bins, reward_profile, hierarchical=hierarchical):
+    encoding = manifest.get("target_encoding") if isinstance(manifest, dict) else None
+    if encoding not in ("two_hot", "nearest_bin") or manifest != value_head_manifest(
+        hidden_size, num_bins, reward_profile, hierarchical=hierarchical, target_encoding=encoding
+    ):
         raise ValueError("Compaction value-head manifest does not match the policy model")
     head.load_state_dict(load_file(str(weights_path)))
     return head, True

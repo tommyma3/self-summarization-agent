@@ -116,7 +116,11 @@ def test_sparse_causal_heads_fit_freeze_resume_and_actor_batch(tiny, tmp_path):
     frozen = frozen_target_artifact(samples, values, "base", cfg, METHOD, chains, "source")
     original = deepcopy(critic.head.state_dict())
     targets = {sample_key(s): frozen["rows"][0]["target"]}
+    # Both decisions belong to this rollout, including its policy-masked summary.
+    labels = [int(y * (cfg.num_bins - 1) + 0.5) for y in targets[sample_key(s)]]
+    expected_ce = -logits.float().log_softmax(-1)[range(len(labels)), labels].mean().item()
     _, metrics = critic.fit(samples, scalar_targets=targets)
+    assert metrics["value/epoch_1/target_ce"] == pytest.approx(expected_ce)
     assert metrics["value/eval_after/summary/state_count"] == metrics["value/eval_after/research/state_count"] == 1
     assert all(not torch.equal(v, original[k]) for k, v in critic.head.state_dict().items())
     critic.frozen_digest, critic.source_critic_identity = frozen["digest"], "source"

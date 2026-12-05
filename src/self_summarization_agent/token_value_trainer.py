@@ -7,7 +7,7 @@ from dataclasses import dataclass
 import torch
 
 from .token_value import critic_token_positions, token_diagnostics, validate_token_samples
-from .value_model import expected_categorical_value, outcome_log_losses, two_hot_targets
+from .value_model import expected_categorical_value, outcome_log_losses, nearest_bin_indices
 from .hierarchical_value import decision_spans, decision_diagnostics
 from .separate_value import sample_key
 
@@ -131,7 +131,9 @@ class TokenValueTrainerMixin:
                 values = decision_targets[sample_key(s)]
                 if len(values) != len(positions):
                     raise ValueError("Frozen targets must cover every decision")
-                targets.append(two_hot_targets(torch.tensor(values), self.config.num_bins, self.config.reward_profile))
+                targets.append(nearest_bin_indices(
+                    torch.tensor(values, dtype=torch.float64), self.config.num_bins, self.config.reward_profile
+                ))
         prepare_seconds = time.monotonic() - started
         rollouts = {}
         for i, s in enumerate(samples):
