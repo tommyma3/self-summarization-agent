@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, field
-from hashlib import sha256
+from functools import cached_property
 import inspect
 import json
 import os
@@ -17,7 +17,7 @@ from self_summarization_agent.chat_template import configure_tokenizer_chat_temp
 from self_summarization_agent.models import Message, ToolCall
 from self_summarization_agent.prompts import ConversationPrompt, serialize_messages
 from self_summarization_agent.token_stream import FULL_VOCAB_LOGPROBS, GRAMMAR_MASKED_LOGPROBS, TokenRequest
-from self_summarization_agent.token_renderer import SUMMARY_BODY_REGEX, QwenAgentTokenRenderer, parse_native_completion
+from self_summarization_agent.token_renderer import SUMMARY_BODY_REGEX, MalformedThinking, QwenAgentTokenRenderer, native_call_id, parse_native_body
 
 
 class TextGenerator(Protocol):
@@ -44,11 +44,6 @@ class GenerationResult:
     usage: dict[str, Any] | None = None
 
 
-def _native_routing_message(raw: str, prompt_ids: list[int], completion_ids: list[int], *, thinking: bool) -> Message | None:
-    call_id = "call_" + sha256(json.dumps([prompt_ids, completion_ids]).encode()).hexdigest()[:24]
-    return parse_native_completion(raw, require_thinking_close=thinking, call_id=call_id)
-
-
 def _native_control_body_regex(kind: str) -> str:
     body = (SUMMARY_BODY_REGEX if kind == "summary" else
             r"<tool_call>\s*<function=finish>\s*<parameter=answer>[\s\S]+?</parameter>\s*</function>\s*</tool_call>")
@@ -56,9 +51,20 @@ def _native_control_body_regex(kind: str) -> str:
 
 
 class TokenInputGenerator:
-    def create_token_renderer(self) -> QwenAgentTokenRenderer:
+    @cached_property
+    def _token_renderer(self) -> QwenAgentTokenRenderer:
         return QwenAgentTokenRenderer(self.tokenizer, enable_thinking=self.enable_thinking,
                                      native_tools=bool(getattr(self, "supports_native_tools", False)))
+
+    def create_token_renderer(self) -> QwenAgentTokenRenderer:
+        return self._token_renderer
+
+    def _native_routing_message(self, raw: str, prompt_ids: list[int], ids: list[int]) -> Message | None:
+        try:
+            reasoning, body = self._token_renderer.split_sampled_thinking(raw, ids)
+        except MalformedThinking:
+            return None
+        return parse_native_body(body, reasoning=reasoning, call_id=native_call_id(prompt_ids, ids))
 
 
 def _object_payload(value: Any) -> dict[str, Any]:
@@ -338,7 +344,7 @@ class OpenAICompatibleGenerator(TokenInputGenerator):
             raise RuntimeError("Token endpoint changed the submitted prompt IDs")
         raw = self.tokenizer.decode(ids, skip_special_tokens=False)
         return GenerationResult(text=raw, prompt_token_ids=prompt_ids, completion_token_ids=ids,
-                                message=_native_routing_message(raw, prompt_ids, ids, thinking=self.enable_thinking),
+                                message=self._native_routing_message(raw, prompt_ids, ids),
                                 finish_reason=choice.get("finish_reason"))
 
     def generate_token_batch(self, requests: list[TokenRequest]) -> list[GenerationResult]:
@@ -590,7 +596,7 @@ class VLLMGenerator(TokenInputGenerator):
         ids = _required_int_list(list(completion.token_ids), field_name="completion token_ids")
         logprobs = _extract_completion_token_logprobs(completion)
         raw = self.tokenizer.decode(ids, skip_special_tokens=False)
-        message = (_native_routing_message(raw, prompt_ids, ids, thinking=self.enable_thinking)
+        message = (self._native_routing_message(raw, prompt_ids, ids)
                    if self.supports_native_tools else None)
         return GenerationResult(
             text=raw, message=message,

@@ -35,14 +35,15 @@ from self_summarization_agent.trajectory import (
     TRAJECTORY_SCHEMA_VERSION,
 )
 from self_summarization_agent.token_stream import IntervalTokenLedger, TokenRequest
-from self_summarization_agent.token_renderer import SUMMARY_BODY_REGEX, UnsupportedTokenBoundary, parse_native_completion, recover_json_call
+from self_summarization_agent.token_renderer import (
+    SUMMARY_BODY_REGEX, THINK_CLOSE_TOKEN, MalformedThinking, UnsupportedTokenBoundary,
+    classify_thinking_closure, native_call_id, parse_native_body, recover_json_call,
+)
 
 
 _JSON_DECODER = json.JSONDecoder()
 _THINK_END_RE = re.compile(r"</think\s*>", flags=re.IGNORECASE)
 _THINK_START_RE = re.compile(r"^\s*<think\b[^>]*>", flags=re.IGNORECASE)
-_THINK_CLOSE_LIKE_RE = re.compile(r"</\s*think[^>]*>", flags=re.IGNORECASE)
-THINK_CLOSE_TOKEN = "</think>"
 _SUMMARY_BLOCK_RE = re.compile(
     r"<\s*summary\s*>(.*?)<\s*/\s*summary\s*>",
     flags=re.IGNORECASE | re.DOTALL,
@@ -99,21 +100,6 @@ def _extract_completed_thinking(raw_output: str) -> ThinkingExtraction | None:
     thinking = _THINK_START_RE.sub("", thinking).strip()
     remainder = raw_output[think_end.end() :].strip()
     return ThinkingExtraction(thinking=thinking, remainder=remainder)
-
-
-def classify_thinking_closure(raw_output: str, *, enable_thinking: bool) -> str | None:
-    """Return a malformed reason for unclosed/wrongly-closed thinking, else None.
-
-    Only the byte-exact ``</think>`` closes the block; known typos such as
-    ``</thinking>`` and case/whitespace variants are classified, never repaired.
-    """
-    if not enable_thinking:
-        return None
-    close_like = list(_THINK_CLOSE_LIKE_RE.finditer(raw_output))
-    exact = [match for match in close_like if match.group(0) == THINK_CLOSE_TOKEN]
-    if exact and not any(match.group(0) != THINK_CLOSE_TOKEN for match in close_like):
-        return None
-    return "wrongly_closed_thinking" if close_like else "unclosed_thinking"
 
 
 def _iter_json_objects(text: str):
@@ -519,7 +505,9 @@ class EpisodeRuntime:
 
     def _build_forced_answer_prompt(self, active: _ActiveEpisode) -> ConversationPrompt:
         messages = list(active.state.messages)
-        messages.append(Message(role="system", content=self.scaffold.forced_control if self.scaffold is not None else build_forced_answer_prompt()))
+        control = (self.scaffold.forced_control if self.scaffold is not None
+                   else build_forced_answer_prompt(native_tools=self._uses_native_tools))
+        messages.append(Message(role="system", content=control))
         if self._uses_native_tools:
             return ConversationPrompt(
                 messages,
@@ -972,22 +960,29 @@ class EpisodeRuntime:
 
     def _parse_action_output(
         self,
+        active: _ActiveEpisode,
         generated_output: _GeneratedOutput,
     ) -> tuple[list[_ToolInvocation], str, Message | None] | None:
         if not self._uses_native_tools:
+            if active.token_ledger is not None:
+                anomaly = classify_thinking_closure(
+                    generated_output.text, enable_thinking=self.token_renderer.enable_thinking)
+                if anomaly:
+                    active.turn_records.append({"kind": "format_anomaly", "query_id": active.state.query_id,
+                                                "anomaly": anomaly})
+                    return None
+                try:
+                    self.token_renderer.validate_completion_boundary(
+                        generated_output.completion_token_ids, generated_output.finish_reason)
+                except UnsupportedTokenBoundary:
+                    return None
             parsed = parse_model_tool_call(generated_output.text)
             if parsed is None:
                 return None
             payload, normalized_output = parsed
             return [_ToolInvocation(payload["tool_name"], payload["arguments"])], normalized_output, None
-        message = generated_output.message
-        if self.scaffold is not None:
-            from hashlib import sha256
-            call_id = "call_" + sha256(json.dumps([
-                generated_output.prompt_token_ids, generated_output.completion_token_ids
-            ]).encode()).hexdigest()[:24]
-            message = self.scaffold.parse(generated_output.text, call_id=call_id,
-                                          thinking=self.token_renderer.enable_thinking)
+        message = (self._parse_token_message(active, generated_output)
+                   if active.token_ledger is not None else generated_output.message)
         if message is None or not message.tool_calls:
             return None
         calls = [_ToolInvocation(call.name, call.arguments, call.id) for call in message.tool_calls]
@@ -1030,28 +1025,7 @@ class EpisodeRuntime:
             active.token_usage.forced_answer_generated_tokens += generated_output.completion_tokens
         else:
             active.token_usage.reasoning_generated_tokens += generated_output.completion_tokens
-        if (
-            active.token_ledger is not None
-            and self.token_renderer is not None
-            and self.token_renderer.enable_thinking
-        ):
-            closure_reason = classify_thinking_closure(raw_output, enable_thinking=True)
-            if closure_reason is not None:
-                active.turn_records.append({
-                    "kind": "format_anomaly",
-                    "query_id": state.query_id,
-                    "anomaly": closure_reason,
-                })
-                active.result = self._malformed_result(
-                    active,
-                    prompt,
-                    raw_output,
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=generated_output.completion_tokens,
-                    generation_kind=generation_kind,
-                )
-                return None
-        parsed_action = self._parse_action_output(generated_output)
+        parsed_action = self._parse_action_output(active, generated_output)
         if parsed_action is None:
             active.result = self._malformed_result(
                 active,
@@ -1089,16 +1063,6 @@ class EpisodeRuntime:
                 generation_kind=generation_kind,
             )
             return None
-
-        if active.token_ledger is not None:
-            try:
-                self.token_renderer.validate_completion_boundary(
-                    generated_output.completion_token_ids, generated_output.finish_reason)
-            except UnsupportedTokenBoundary:
-                active.result = self._malformed_result(active, prompt, raw_output,
-                    prompt_tokens=prompt_tokens, completion_tokens=generated_output.completion_tokens,
-                    generation_kind=generation_kind)
-                return None
 
         tool_name, arguments = first_call.name, first_call.arguments
         scaffold_complete = self.scaffold is not None and self.scaffold.is_complete(
@@ -1369,28 +1333,7 @@ class EpisodeRuntime:
         self._append_output(active, generated_output, "forced_answer")
         raw_output = generated_output.text
         active.token_usage.forced_answer_generated_tokens += generated_output.completion_tokens
-        if (
-            active.token_ledger is not None
-            and self.token_renderer is not None
-            and self.token_renderer.enable_thinking
-        ):
-            closure_reason = classify_thinking_closure(raw_output, enable_thinking=True)
-            if closure_reason is not None:
-                active.turn_records.append({
-                    "kind": "format_anomaly",
-                    "query_id": state.query_id,
-                    "anomaly": closure_reason,
-                })
-                active.result = self._malformed_result(
-                    active,
-                    prompt,
-                    raw_output,
-                    prompt_tokens=prompt_tokens,
-                    completion_tokens=generated_output.completion_tokens,
-                    generation_kind="forced_answer",
-                )
-                return
-        parsed_action = self._parse_action_output(generated_output)
+        parsed_action = self._parse_action_output(active, generated_output)
         if parsed_action is None or len(parsed_action[0]) != 1:
             active.result = self._malformed_result(
                 active,
@@ -1404,15 +1347,6 @@ class EpisodeRuntime:
 
         (call,), normalized_output, assistant_message = parsed_action
         tool_name, arguments = call.name, call.arguments
-        if active.token_ledger is not None:
-            try:
-                self.token_renderer.validate_completion_boundary(
-                    generated_output.completion_token_ids, generated_output.finish_reason)
-            except UnsupportedTokenBoundary:
-                active.result = self._malformed_result(active, prompt, raw_output,
-                    prompt_tokens=prompt_tokens, completion_tokens=generated_output.completion_tokens,
-                    generation_kind="forced_answer")
-                return
         if self.scaffold is not None:
             if self.scaffold.is_complete(tool_name, query_id=query_id, forced=True):
                 tool_name, arguments = "finish", {"answer": ""}
@@ -1509,51 +1443,41 @@ class EpisodeRuntime:
             active.context_manager.assert_fits(prompt, reserved_tokens=self.max_summary_tokens)
         return prompt
 
-    def _parse_token_summary(self, active: _ActiveEpisode, output: _GeneratedOutput) -> Message | None:
+    def _parse_token_message(self, active: _ActiveEpisode, output: _GeneratedOutput) -> Message | None:
         renderer = self.token_renderer
         ids = output.completion_token_ids
-        assert ids is not None  # Already committed to the interval ledger.
-        text = output.text
-        thinking = renderer.enable_thinking
-        anomaly = classify_thinking_closure(text, enable_thinking=thinking)
-        reasoning = None
-        if thinking and anomaly is None:
-            if renderer.think_end_id is not None:
-                # Ordinary tokens can spell "</think>" inside reasoning. Only the
-                # sampled control ID separates reasoning from the visible answer.
-                count = ids.count(renderer.think_end_id)
-                if count == 1:
-                    boundary = ids.index(renderer.think_end_id)
-                    reasoning = renderer.tokenizer.decode(ids[:boundary], skip_special_tokens=False)
-                    text = renderer.tokenizer.decode(ids[boundary:], skip_special_tokens=False)
-                else:
-                    anomaly = "unclosed_thinking" if count == 0 else "ambiguous_thinking_boundary"
-            elif text.count(THINK_CLOSE_TOKEN) != 1:
-                anomaly = "ambiguous_thinking_boundary"
-        if anomaly:
-            active.turn_records.append({"kind": "format_anomaly", "query_id": active.state.query_id,
-                                        "anomaly": anomaly})
-            return None
+        assert ids is not None and output.prompt_token_ids is not None  # Committed ledger evidence.
         try:
+            reasoning, body = renderer.split_sampled_thinking(output.text, ids)
             renderer.validate_completion_boundary(ids, output.finish_reason)
+        except MalformedThinking as exc:
+            active.turn_records.append({"kind": "format_anomaly", "query_id": active.state.query_id,
+                                        "anomaly": str(exc)})
+            return None
         except UnsupportedTokenBoundary:
             return None
 
         if self.scaffold is not None:
-            message = self.scaffold.parse(text, call_id="summary-diagnostic", thinking=thinking)
-        elif self._uses_native_tools:
-            message = (parse_native_completion(text, require_thinking_close=True)
-                       if reasoning is not None else output.message)
-        elif thinking:
-            parts = _extract_completed_thinking(text)
-            if parts is None:
-                return None
-            message = Message(role="assistant", content=parts.remainder, reasoning_content=parts.thinking)
-        else:
-            message = Message(role="assistant", content=text)
-        if message is not None and reasoning is not None:
-            message = replace(message, reasoning_content=reasoning.removeprefix("<think>").strip())
-        return message
+            # The scaffold parser accepts a full turn. Anchor its routing view at
+            # the verified boundary so a quoted delimiter cannot split reasoning.
+            text = THINK_CLOSE_TOKEN + body if reasoning is not None else body
+            message = self.scaffold.parse(text, call_id=native_call_id(output.prompt_token_ids, ids),
+                                          thinking=reasoning is not None)
+            return replace(message, reasoning_content=reasoning) if message is not None else None
+        if self._uses_native_tools:
+            message = parse_native_body(body, reasoning=reasoning, call_id=native_call_id(output.prompt_token_ids, ids))
+            if message and message.tool_calls and output.message:
+                # A backend may supply its own linked IDs. Only carry them over
+                # when its calls agree with the sampled payload in order.
+                supplied = output.message.tool_calls
+                if len(supplied) == len(message.tool_calls) and all(
+                    call.name == parsed.name and call.arguments == parsed.arguments
+                    for call, parsed in zip(supplied, message.tool_calls)
+                ):
+                    for call, parsed in zip(supplied, message.tool_calls):
+                        parsed.id = call.id
+            return message
+        return Message(role="assistant", content=body, reasoning_content=reasoning)
 
     def _apply_summary_output(
         self,
@@ -1582,7 +1506,7 @@ class EpisodeRuntime:
         active.token_usage.summary_generated_tokens += generated_output.completion_tokens
         summary_message = generated_output.message
         if active.token_ledger is not None:
-            summary_message = self._parse_token_summary(active, generated_output)
+            summary_message = self._parse_token_message(active, generated_output)
             summary_extraction = extract_structured_summary(summary_message) if summary_message is not None else None
         elif self._uses_native_tools and summary_message is not None:
             summary_extraction = extract_structured_summary(summary_message)

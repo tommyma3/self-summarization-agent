@@ -7,6 +7,7 @@ from self_summarization_agent.models import EpisodeState, Message, ToolCall
 from self_summarization_agent.prompts import (
     ConversationPrompt,
     build_compacted_messages,
+    build_forced_answer_prompt,
     build_forced_answer_system_prompt,
     build_initial_messages,
     build_system_prompt,
@@ -37,6 +38,17 @@ def test_system_prompt_lists_normal_action_formats() -> None:
     assert "Confidence:" in prompt
     assert "<answer>" not in prompt
     assert "do not search, retrieve, or answer" in prompt
+
+
+def test_native_prompts_require_the_formatted_answer_in_a_finish_call() -> None:
+    initial = build_initial_messages("question", native_tools=True)
+    compacted = build_compacted_messages("question", "evidence", native_tools=True)
+    assert compacted[:2] == initial
+    for prompt in (initial[0].content, build_forced_answer_prompt(native_tools=True)):
+        assert "call finish(answer)" in prompt.lower()
+        assert "answer argument" in prompt
+        assert all(field in prompt for field in ("Explanation:", "Exact Answer:", "Confidence:"))
+    assert "finish(answer)" not in build_forced_answer_prompt()
 
 
 def test_tool_result_wrapper_preserves_raw_result_text() -> None:

@@ -49,6 +49,15 @@ class Tokenizer:
         return self.encode(text) if kwargs.get("tokenize") else text
 
 
+class ThinkingTokenizer(Tokenizer):
+    # § in a scripted sample is one control ID. Literal "</think>" uses ordinary IDs.
+    def get_vocab(self):
+        return {**super().get_vocab(), "</think>": ord("§") + 100}
+
+    def decode(self, ids, skip_special_tokens=False):
+        return super().decode(ids, skip_special_tokens).replace("§", "</think>")
+
+
 class TokenModel:
     require_exact_token_ids = True
     max_new_tokens = 1024
@@ -469,7 +478,7 @@ def native_action(*calls):
 def test_multiple_native_calls_complete_one_round_before_the_next_generation(summary, termination):
     action = native_action(
         ("get_document", "docid", "d"), ("search", "query", "q"), ("search", "query", "q")
-    )
+    ).replace("</think>", "</think>I will look up these sources.", 1)
     valid = summary in (None, SUMMARY)
     outputs = [action] + ([summary] if summary else [])
     if valid:
@@ -486,11 +495,13 @@ def test_multiple_native_calls_complete_one_round_before_the_next_generation(sum
     assert record["termination_kind"] == termination
     assistant, *tools = record["messages"][2:6]
     assert assistant["role"] == "assistant"
+    assert assistant["content"] == "I will look up these sources."
     document_parameters = record["tools"][1]["function"]["parameters"]
     assert document_parameters["required"] == ["docid"]
     assert "docid" in document_parameters["properties"]
     assert [tool["role"] for tool in tools] == ["tool"] * 3
     call_ids = [call["id"] for call in assistant["tool_calls"]]
+    assert call_ids == [call.id for call in model.results[0].message.tool_calls]
     assert len(set(call_ids)) == 3
     assert [tool["tool_call_id"] for tool in tools] == call_ids
     assert tools[0]["content"] == "fact"
@@ -697,6 +708,8 @@ def test_force_answer_at_compaction_limit_appends_one_terminal_control(native, l
     assert control["role"] == "system" and "<forced_answer_request>" in control["content"]
     if native:
         assert terminal["messages"][-3]["tool_call_id"] == terminal["messages"][-4]["tool_calls"][0]["id"]
+        assert "finish(answer)" in control["content"]
+        assert control["content"] in model.tokenizer.decode(model.requests[-1].prompt_token_ids)
     action, answer = terminal["collection_tokens"]["generations"]
     assert answer["prompt_token_ids"][:len(action["full_token_ids"])] == action["full_token_ids"]
     assert len(extract_trainable_samples(result.trajectory_records, result.turn_rewards)) == limit + 1
@@ -817,18 +830,10 @@ def test_native_malformed_summary_keeps_raw_sample_and_terminates(summary):
     ("§<summary>first</summary>§<summary>second</summary>", "malformed_tool_call", None),
 ])
 def test_native_summary_uses_the_sampled_thinking_boundary(sample, status, expected):
-    class SummaryTokenizer(Tokenizer):
-        # § in the scripted sample stands for one atomic closing token.
-        # The literal string "</think>" uses ordinary tokens with the same decoding.
-        def get_vocab(self):
-            return {**super().get_vocab(), "</think>": ord("§") + 100}
-
-        def decode(self, ids, skip_special_tokens=False):
-            return super().decode(ids, skip_special_tokens).replace("§", "</think>")
-
-    model = TokenModel([native_call("search", "query", "q"), sample + "<|im_end|>",
-                        native_call("finish", "answer", "done")], native=True)
-    model.tokenizer = SummaryTokenizer()
+    search = native_call("search", "query", "q").replace("</think>", "§", 1)
+    finish = native_call("finish", "answer", "done").replace("</think>", "§", 1)
+    model = TokenModel([search, sample + "<|im_end|>", finish], native=True)
+    model.tokenizer = ThinkingTokenizer()
     result = runtime(model, context_threshold_tokens=1).run("q", "question")
 
     assert result.status == status
@@ -845,6 +850,64 @@ def test_native_summary_uses_the_sampled_thinking_boundary(sample, status, expec
         successor = result.trajectory_records[1]["messages"]
         assert successor[:2] == archived["messages"][:2]
         assert successor[2] == {"role": "user", "content": format_compacted_summary(expected)}
+
+
+@pytest.mark.parametrize("forced", [False, True], ids=["action", "forced_answer"])
+@pytest.mark.parametrize(("thinking", "anomaly"), [
+    ("Quoted </think> before the real boundary.§", None),
+    ("Only an ordinary </think>", "unclosed_thinking"),
+    ("Two sampled closes§§", "ambiguous_thinking_boundary"),
+    ("Wrong close</thinking>", "wrongly_closed_thinking"),
+])
+def test_native_call_uses_sampled_thinking_boundary(forced, thinking, anomaly):
+    call = (native_call("finish", "answer", "a literal </think> in the answer") if forced
+            else native_call("search", "query", "a literal </think> in the query"))
+    sample = thinking + "I have enough information for this step.\n" + call.removeprefix("</think>")
+    finish = native_call("finish", "answer", "done").replace("</think>", "§", 1)
+    model = TokenModel([sample, finish], native=True)
+    model.tokenizer = ThinkingTokenizer()
+    result = runtime(model, max_tool_calls=0 if forced else None).run("q", "question")
+
+    record, = result.trajectory_records
+    first = record["collection_tokens"]["generations"][0]
+    assert first["completion_token_ids"] == model.results[0].completion_token_ids
+    turn = next(t for t in result.turn_records if "completion" in t)
+    assert turn["completion"] == model.results[0].text
+    assert turn["generation_kind"] == ("forced_answer" if forced else "action")
+    if anomaly:
+        assert result.status == "malformed_tool_call"
+        assert [t["anomaly"] for t in result.turn_records if t["kind"] == "format_anomaly"] == [anomaly]
+        assert result.tool_call_counts["search"] == 0
+        assert result.final_answer is None
+        assert len(model.requests) == 1
+    else:
+        assert result.status == "completed"
+        message = turn["assistant_message"]
+        assert message["reasoning_content"] == "sampled-only-reason" + thinking.removesuffix("§")
+        assert message["content"] == "I have enough information for this step."
+        if forced:
+            assert result.final_answer == "a literal </think> in the answer"
+        else:
+            assert message["tool_calls"][0]["function"]["arguments"] == {"query": "a literal </think> in the query"}
+            assert result.tool_call_counts["search"] == 1
+            assert record["messages"][3]["tool_call_id"] == message["tool_calls"][0]["id"]
+            assert list(model.requests[1].prompt_token_ids[:len(first["full_token_ids"])]) == first["full_token_ids"]
+
+
+@pytest.mark.parametrize("prefix,suffix", [
+    ("", "some trailing prose"),
+    ("<tool_call>incomplete earlier call\n", ""),
+    ("<summary_request>\n", ""),
+    ('{"name":"search","arguments":{"query":"first"}}\n', ""),
+])
+def test_prose_before_native_calls_does_not_hide_invalid_or_mixed_calls(prefix, suffix):
+    action = native_action(("search", "query", "q"), ("get_document", "docid", "d"))
+    body = action.removeprefix("</think>").removesuffix("<|im_end|>")
+    sample = "</think>I will check both sources.\n" + prefix + body + suffix + "<|im_end|>"
+    model = TokenModel([sample], native=True)
+    result = runtime(model).run("q", "question")
+    assert result.status == "malformed_tool_call"
+    assert result.tool_call_counts == {"search": 0, "get_document": 0}
 
 
 def test_collection_trace_shows_raw_native_calls_and_recorded_inputs(tmp_path, monkeypatch):
@@ -885,7 +948,7 @@ def test_vllm_adapter_submits_ids_and_preserves_raw_sampled_logprobs(native):
     generator = VLLMGenerator.__new__(VLLMGenerator)
     generator.supports_native_tools = native
     generator.enable_thinking = True
-    generator.tokenizer = Tokenizer()
+    generator.tokenizer = ThinkingTokenizer()
     generator.max_new_tokens = 99
     generator.temperature = 0.7
     generator.top_p = 0.9
@@ -893,7 +956,8 @@ def test_vllm_adapter_submits_ids_and_preserves_raw_sampled_logprobs(native):
     generator.sampling_extra = {}
     generator._sampling_params_cls = lambda **kw: kw
     seen = []
-    ids = [999999] + generator.tokenizer.encode(native_call("search", "query", "q"))
+    sample = "Quoted </think> in reasoning.§I will search.\n" + native_call("search", "query", "q").removeprefix("</think>")
+    ids = [999999] + generator.tokenizer.encode(sample)
     def generate(prompts, params):
         seen.append((prompts, params))
         completion = SimpleNamespace(token_ids=ids, logprobs=[{i: SimpleNamespace(logprob=-0.2)} for i in ids],
@@ -911,10 +975,12 @@ def test_vllm_adapter_submits_ids_and_preserves_raw_sampled_logprobs(native):
     assert result.completion_token_ids == ids
     assert result.token_logprobs == [-0.2] * len(ids)
     assert result.token_logprobs_mode == "full_vocab_raw_logprobs"
-    assert result.text == "sampled-only-reason" + native_call("search", "query", "q")
+    assert result.text == "sampled-only-reason" + sample.replace("§", "</think>")
     if native:
         call, = result.message.tool_calls
         assert call.name == "search" and call.arguments == {"query": "q"} and call.id
+        assert result.message.reasoning_content == "sampled-only-reasonQuoted </think> in reasoning."
+        assert result.message.content == "I will search."
     else:
         assert result.message is None
 

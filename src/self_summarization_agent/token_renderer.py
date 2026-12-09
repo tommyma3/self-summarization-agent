@@ -24,6 +24,34 @@ _NATIVE_CALL = re.compile(
 )
 _NATIVE_ARGUMENTS = {"search": "query", "get_document": DOCUMENT_ID_ARGUMENT, "finish": "answer"}
 _NESTED_CALL_MARKUP = re.compile(r"</?(?:tool_call>|function[=>]|parameter[=>])")
+_CALL_OR_PROTOCOL_START = re.compile(
+    r'<\s*/?\s*(?:tool_calls?|tool_response|function|parameter|think(?:ing)?|analysis|summary(?:_request)?'
+    r'|forced_answer_request|search|document|answer)\b'
+    r'|<\||\{\s*"',
+    re.IGNORECASE,
+)
+_THINK_CLOSE_LIKE_RE = re.compile(r"</\s*think[^>]*>", re.IGNORECASE)
+THINK_CLOSE_TOKEN = "</think>"
+
+
+def classify_thinking_closure(raw_output: str, *, enable_thinking: bool) -> str | None:
+    """Classify misspelled and missing closers in a decoded completion."""
+    if not enable_thinking:
+        return None
+    closes = _THINK_CLOSE_LIKE_RE.findall(raw_output)
+    if not closes:
+        return "unclosed_thinking"
+    if any(close != THINK_CLOSE_TOKEN for close in closes):
+        return "wrongly_closed_thinking"
+    return None
+
+
+class MalformedThinking(ValueError):
+    pass
+
+
+def native_call_id(prompt_ids: list[int], completion_ids: list[int]) -> str:
+    return "call_" + sha256(json.dumps([prompt_ids, completion_ids]).encode()).hexdigest()[:24]
 
 
 def recover_call_wrapper(body: str) -> str:
@@ -73,8 +101,8 @@ def recover_json_call(body: str) -> tuple[str, dict[str, Any]] | None:
 
 def parse_native_completion(text: str, *, require_thinking_close: bool = False,
                             call_id: str | None = None) -> Message | None:
-    """Routing view only; never used to rebuild inference tokens."""
-    body = text.removesuffix("<|im_end|>").strip()
+    """Text-only compatibility parser. Exact-token callers split the sampled IDs first."""
+    body = text.strip()
     reasoning = None
     if "</think>" in body:
         reasoning, body = body.split("</think>", 1)
@@ -82,19 +110,28 @@ def parse_native_completion(text: str, *, require_thinking_close: bool = False,
         body = body.strip()
     elif require_thinking_close or body.startswith("<think>"):
         return None
-    body = recover_call_wrapper(body)
+    return parse_native_body(body, reasoning=reasoning,
+                             call_id=call_id or "call_" + sha256(text.encode()).hexdigest()[:24])
+
+
+def parse_native_body(body: str, *, reasoning: str | None, call_id: str) -> Message | None:
+    """Parse a visible call suffix and keep preceding prose as assistant content."""
+    visible = body.removesuffix("<|im_end|>").strip()
+    marker = _CALL_OR_PROTOCOL_START.search(visible)
+    if marker is None:
+        return Message(role="assistant", content=visible, reasoning_content=reasoning)
+    content = visible[:marker.start()].rstrip()
+    body = recover_call_wrapper(visible[marker.start():])
     recovered = recover_json_call(body)
     if recovered is not None:
         name, args = recovered
         key = _NATIVE_ARGUMENTS.get(name)
         if key is None or set(args) != {key} or not isinstance(args[key], str):
             return None
-        return Message(role="assistant", reasoning_content=reasoning, tool_calls=[
-            ToolCall(id=call_id or "call_" + sha256(text.encode()).hexdigest()[:24],
-                     name=name, arguments=args)])
+        return Message(role="assistant", content=content, reasoning_content=reasoning,
+                       tool_calls=[ToolCall(id=call_id, name=name, arguments=args)])
     if "<tool_call>" not in body:
-        return Message(role="assistant", content=body, reasoning_content=reasoning)
-    call_id = call_id or "call_" + sha256(text.encode()).hexdigest()[:24]
+        return Message(role="assistant", content=visible, reasoning_content=reasoning)
     calls = []
     position = 0
     while position < len(body):
@@ -109,7 +146,7 @@ def parse_native_completion(text: str, *, require_thinking_close: bool = False,
         calls.append(ToolCall(id=call_id if not calls else f"{call_id}_{len(calls) + 1}",
                               name=name, arguments={argument: value[1]}))
         position = match.end()
-    return Message(role="assistant", content="", reasoning_content=reasoning,
+    return Message(role="assistant", content=content, reasoning_content=reasoning,
                    tool_calls=calls)
 
 
@@ -124,7 +161,7 @@ class QwenAgentTokenRenderer:
         self.tokenizer = tokenizer
         self.enable_thinking = enable_thinking
         self.native_tools = native_tools
-        self.forced_control = forced_control or build_forced_answer_prompt()
+        self.forced_control = forced_control or build_forced_answer_prompt(native_tools=native_tools)
         self.summary_control = summary_control or build_summary_prompt()
         approved = load_chat_template(TEMPLATE_PATH)
         if tokenizer.chat_template != approved:
@@ -139,7 +176,29 @@ class QwenAgentTokenRenderer:
         identity = [TITO_CONTRACT, approved, tokenizer_spec, enable_thinking, native_tools]
         if scaffold_fingerprint is not None:
             identity.extend([scaffold_fingerprint, self.forced_control, self.summary_control])
+        elif native_tools:
+            identity.append(self.forced_control)
         self.fingerprint = sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
+
+    def split_sampled_thinking(self, text: str, ids: list[int]) -> tuple[str | None, str]:
+        """Use the unique sampled control ID even when ordinary tokens spell the same tag."""
+        if not self.enable_thinking and not text.lstrip().startswith("<think>"):
+            return None, text
+        anomaly = classify_thinking_closure(text, enable_thinking=True)
+        if anomaly:
+            raise MalformedThinking(anomaly)
+        if self.think_end_id is not None:
+            count = ids.count(self.think_end_id)
+            if count != 1:
+                raise MalformedThinking("unclosed_thinking" if count == 0 else "ambiguous_thinking_boundary")
+            boundary = ids.index(self.think_end_id)
+            reasoning = self.tokenizer.decode(ids[:boundary], skip_special_tokens=False)
+            body = self.tokenizer.decode(ids[boundary + 1:], skip_special_tokens=False)
+        else:
+            if text.count(THINK_CLOSE_TOKEN) != 1:
+                raise MalformedThinking("ambiguous_thinking_boundary")
+            reasoning, body = text.split(THINK_CLOSE_TOKEN)
+        return reasoning.strip().removeprefix("<think>").strip(), body
 
     def _encode(self, text: str) -> tuple[int, ...]:
         return token_ids(self.tokenizer.encode(text, add_special_tokens=False))

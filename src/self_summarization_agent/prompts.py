@@ -215,12 +215,15 @@ def build_native_tool_system_prompt() -> str:
     return f"""You are a deep research agent. You need to answer the given question by interact
 ing with a search engine, using the search tool provided. Please perform reasoning and
 use the tool step by step, in an interleaved manner. You may use the search tool multiple times.
+To submit your final answer, call finish(answer) exactly once. Put the entire formatted answer in the answer argument.
 {_FINAL_ANSWER_FORMAT}"""
 
 
-def build_forced_answer_prompt() -> str:
-    return """<forced_answer_request>
-The final-answer boundary has been reached. Provide your best-supported final answer using the Explanation:, Exact Answer:, and Confidence: sections specified in the system instructions. Do not search or retrieve more documents.
+def build_forced_answer_prompt(*, native_tools: bool = False) -> str:
+    instruction = ("Call finish(answer) with your entire best-supported final answer in the answer argument"
+                   if native_tools else "Provide your best-supported final answer")
+    return f"""<forced_answer_request>
+The final-answer boundary has been reached. {instruction} using the Explanation:, Exact Answer:, and Confidence: sections specified in the system instructions. Do not search or retrieve more documents.
 </forced_answer_request>"""
 
 
