@@ -5,9 +5,8 @@ import re
 from typing import Any
 
 from self_summarization_agent.chat_template import INITIAL_TEMPLATE_PATH as TEMPLATE_PATH, load_chat_template
-from self_summarization_agent.models import Message, ToolCall
+from self_summarization_agent.models import Message
 from self_summarization_agent.prompts import (
-    DOCUMENT_ID_ARGUMENT,
     ConversationPrompt,
     build_forced_answer_prompt,
     build_summary_prompt,
@@ -18,18 +17,6 @@ from self_summarization_agent.token_stream import TITO_CONTRACT, token_ids
 
 SUMMARY_BODY_REGEX = r"(?:<analysis>[\s\S]*?</analysis>\s*)?(?:<summary>[\s\S]+?</summary>|[^\s<][\s\S]*)"
 
-_NATIVE_CALL = re.compile(
-    r"<tool_call>\s*<function=(search|get_document|finish)>\s*(.*?)\s*</function>\s*</tool_call>\s*",
-    re.DOTALL,
-)
-_NATIVE_ARGUMENTS = {"search": "query", "get_document": DOCUMENT_ID_ARGUMENT, "finish": "answer"}
-_NESTED_CALL_MARKUP = re.compile(r"</?(?:tool_call>|function[=>]|parameter[=>])")
-_CALL_OR_PROTOCOL_START = re.compile(
-    r'<\s*/?\s*(?:tool_calls?|tool_response|function|parameter|think(?:ing)?|analysis|summary(?:_request)?'
-    r'|forced_answer_request|search|document|answer)\b'
-    r'|<\||\{\s*"',
-    re.IGNORECASE,
-)
 _THINK_CLOSE_LIKE_RE = re.compile(r"</\s*think[^>]*>", re.IGNORECASE)
 THINK_CLOSE_TOKEN = "</think>"
 
@@ -52,20 +39,6 @@ class MalformedThinking(ValueError):
 
 def native_call_id(prompt_ids: list[int], completion_ids: list[int]) -> str:
     return "call_" + sha256(json.dumps([prompt_ids, completion_ids]).encode()).hexdigest()[:24]
-
-
-def recover_call_wrapper(body: str) -> str:
-    """Recover missing outer tags around one complete function in the routing view."""
-    stripped = body.strip()
-    if stripped.count("<function=") != 1:
-        return body
-    if stripped.startswith("<function=") and (
-        stripped.endswith("</function>") or stripped.endswith("</tool_call>")
-    ):
-        stripped = "<tool_call>" + stripped
-    if stripped.startswith("<tool_call>") and stripped.endswith("</function>"):
-        return stripped + "</tool_call>"
-    return stripped
 
 
 def unique_json_object(pairs):
@@ -97,57 +70,6 @@ def recover_json_call(body: str) -> tuple[str, dict[str, Any]] | None:
     except ValueError:
         return None
     return None
-
-
-def parse_native_completion(text: str, *, require_thinking_close: bool = False,
-                            call_id: str | None = None) -> Message | None:
-    """Text-only compatibility parser. Exact-token callers split the sampled IDs first."""
-    body = text.strip()
-    reasoning = None
-    if "</think>" in body:
-        reasoning, body = body.split("</think>", 1)
-        reasoning = reasoning.removeprefix("<think>").strip()
-        body = body.strip()
-    elif require_thinking_close or body.startswith("<think>"):
-        return None
-    return parse_native_body(body, reasoning=reasoning,
-                             call_id=call_id or "call_" + sha256(text.encode()).hexdigest()[:24])
-
-
-def parse_native_body(body: str, *, reasoning: str | None, call_id: str) -> Message | None:
-    """Parse a visible call suffix and keep preceding prose as assistant content."""
-    visible = body.removesuffix("<|im_end|>").strip()
-    marker = _CALL_OR_PROTOCOL_START.search(visible)
-    if marker is None:
-        return Message(role="assistant", content=visible, reasoning_content=reasoning)
-    content = visible[:marker.start()].rstrip()
-    body = recover_call_wrapper(visible[marker.start():])
-    recovered = recover_json_call(body)
-    if recovered is not None:
-        name, args = recovered
-        key = _NATIVE_ARGUMENTS.get(name)
-        if key is None or set(args) != {key} or not isinstance(args[key], str):
-            return None
-        return Message(role="assistant", content=content, reasoning_content=reasoning,
-                       tool_calls=[ToolCall(id=call_id, name=name, arguments=args)])
-    if "<tool_call>" not in body:
-        return Message(role="assistant", content=visible, reasoning_content=reasoning)
-    calls = []
-    position = 0
-    while position < len(body):
-        match = _NATIVE_CALL.match(body, position)
-        if match is None:
-            return None
-        name, parameters = match.groups()
-        argument = _NATIVE_ARGUMENTS[name]
-        value = re.fullmatch(r"<parameter=" + argument + r">\s*([\s\S]*?)\s*</parameter>", parameters)
-        if value is None or _NESTED_CALL_MARKUP.search(value[1]):
-            return None
-        calls.append(ToolCall(id=call_id if not calls else f"{call_id}_{len(calls) + 1}",
-                              name=name, arguments={argument: value[1]}))
-        position = match.end()
-    return Message(role="assistant", content=content, reasoning_content=reasoning,
-                   tool_calls=calls)
 
 
 class UnsupportedTokenBoundary(ValueError):

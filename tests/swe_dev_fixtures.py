@@ -1,6 +1,5 @@
 from pathlib import Path
 import json
-import re
 
 import torch
 from transformers import GPT2Config, GPT2LMHeadModel, PreTrainedTokenizerFast
@@ -23,7 +22,7 @@ class ChunkTokenizer(Tokenizer):
     def encode(self, text, **kwargs):
         assert "sampled-only-reason" not in text, "Historical completion re-encoded"
         result = []
-        for part in re.split(r"(<\|im_start\|>|<\|im_end\|>)", text):
+        for part in self.special_pattern.split(text):
             if part in self.special:
                 result.append(self.special[part])
                 continue
@@ -33,7 +32,9 @@ class ChunkTokenizer(Tokenizer):
         return result
     def decode(self, ids, **kwargs):
         inverse = {v: k for k, v in self.chunks.items()}
-        return "".join({1: "<|im_start|>", 2: "<|im_end|>", 3: "sampled-only-reason"}.get(i, inverse.get(i, "")) for i in ids)
+        inverse.update({v: k for k, v in self.special.items()})
+        inverse[3] = "sampled-only-reason"
+        return "".join(inverse[i] for i in ids)
 
 
 class FixturePolicy(TokenModel):

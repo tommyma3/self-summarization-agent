@@ -7,10 +7,7 @@ from hashlib import sha256
 from importlib.resources import files
 import json
 import math
-import re
 
-from self_summarization_agent.models import Message, ToolCall
-from self_summarization_agent.token_renderer import recover_call_wrapper, recover_json_call, unique_json_object
 from . import KIRA_REVISION, SCAFFOLD_VERSION
 
 
@@ -46,51 +43,6 @@ Pause task execution now to compact the history. Do not call any tool, including
              self.forced_control, self.summary_control, self.forced_body_regex],
             sort_keys=True).encode()).hexdigest()
         self._confirmation_pending: set[str] = set()
-
-    def parse(self, text: str, *, call_id: str, thinking: bool) -> Message | None:
-        body = text.removesuffix("<|im_end|>").strip()
-        reasoning = None
-        if "</think>" in body:
-            reasoning, body = body.split("</think>", 1)
-            reasoning = reasoning.removeprefix("<think>").strip()
-        elif thinking:
-            return None
-        body = recover_call_wrapper(body)
-        recovered = recover_json_call(body)
-        if recovered is not None:
-            name, arguments = recovered
-            if not self.validate(name, arguments):
-                return None
-            return Message(role="assistant", reasoning_content=reasoning,
-                           tool_calls=[ToolCall(id=call_id, name=name, arguments=arguments)])
-        if "<tool_call>" not in body:
-            return Message(role="assistant", content=body.strip(), reasoning_content=reasoning)
-        match = re.fullmatch(r"\s*<tool_call>\s*<function=([a-z_]+)>\s*(.*?)\s*</function>\s*</tool_call>\s*", body, re.S)
-        if match is None:
-            return None
-        name, params = match.groups()
-        arguments = {}
-        cursor = 0
-        # Qwen serializes arrays as JSON, string parameters as literal text.
-        # Remove only the template's one framing newline, never string whitespace.
-        for parameter in re.finditer(r"<parameter=([a-z_]+)>(.*?)</parameter>", params, re.S):
-            if params[cursor:parameter.start()].strip():
-                return None
-            key, value = parameter.groups()
-            if key in arguments:
-                return None
-            value = value.removeprefix("\n").removesuffix("\n")
-            if key == "commands":
-                try:
-                    value = json.loads(value, object_pairs_hook=unique_json_object)
-                except (ValueError, TypeError):
-                    return None
-            arguments[key] = value
-            cursor = parameter.end()
-        if params[cursor:].strip() or not self.validate(name, arguments):
-            return None
-        return Message(role="assistant", reasoning_content=reasoning,
-                       tool_calls=[ToolCall(id=call_id, name=name, arguments=arguments)])
 
     def validate(self, name, arguments):
         if name not in {t["function"]["name"] for t in self.tools}:

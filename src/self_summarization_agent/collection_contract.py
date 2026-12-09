@@ -1,6 +1,7 @@
 """Artifact lineage checks performed before any collection/resume shortcuts."""
 from hashlib import sha256
 from functools import lru_cache
+from importlib.metadata import version
 import json
 import subprocess
 from pathlib import Path
@@ -55,17 +56,17 @@ def collection_profile_id(config: Any, checkpoint: Path, *, existing_id: str | N
     identity = dict(contract=TITO_CONTRACT, routing_policy="recover_calls_plain_summary_v1", template=load_chat_template(config.model.chat_template_path),
                     thinking=config.model.enable_thinking, backend=config.rollout.backend,
                     checkpoint=str(checkpoint), tokenizer_files={})
-    if config.model.enable_thinking:
-        identity["summary_thinking_boundary"] = "sampled_control_token_v1"
     benchmark = getattr(getattr(config, "benchmark", None), "name", "browsecomp")
     if benchmark == "browsecomp" and (getattr(config.rollout, "browsecomp_native_tools", False)
                                       or config.rollout.backend in VLLM_SERVER_BACKENDS):
         from self_summarization_agent.prompts import ACTION_TOOLS, build_native_tool_system_prompt, build_forced_answer_prompt
         identity["browsecomp_native_tools"] = [build_native_tool_system_prompt(), ACTION_TOOLS,
                                                build_forced_answer_prompt(native_tools=True)]
+    if "browsecomp_native_tools" in identity or benchmark in {"terminal-bench", "swe-dev"}:
+        identity["native_turn_parser"] = ["qwen3.extract_reasoning", "qwen3_coder", "strict_tools_v1", version("vllm")]
+    elif config.model.enable_thinking:
+        identity["summary_thinking_boundary"] = "sampled_control_token_v1"
     if benchmark in {"terminal-bench", "swe-dev"}:
-        if config.model.enable_thinking:
-            identity["action_thinking_boundary"] = "sampled_control_token_v1"
         from dataclasses import asdict
         from self_summarization_agent.benchmarks.harbor_common.dataset import benchmark_identity
         identity["benchmark"] = benchmark_identity(config.benchmark)

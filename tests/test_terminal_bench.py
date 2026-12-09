@@ -127,18 +127,22 @@ def test_malformed_action_does_not_execute(output):
 
 
 def test_parser_preserves_command_bytes_and_rejects_bad_types():
-    scaffold = TerminusKiraScaffold(None)
+    rt, _, _ = runtime([])
+
+    def parse(sample):
+        return rt.native_parser.parse(sample, call_id="linked")
+
     keys = "  printf '%s' '$HOME `literal`'\n\n"
     args = dict(analysis="a", plan="p", commands=[dict(keystrokes=keys, duration=1.5)])
-    message = scaffold.parse(call("execute_commands", args), call_id="linked", thinking=True)
+    message = parse(call("execute_commands", args))
     assert message.tool_calls[0].arguments["commands"][0]["keystrokes"] == keys
     assert message.tool_calls[0].id == "linked"
     duplicate = EXECUTE.replace('"duration": 0.1', '"duration": 0.1, "duration": 0.2')
-    assert scaffold.parse(duplicate, call_id="linked", thinking=True) is None
+    assert parse(duplicate) is None
     for duration in (-1, True, "1", float("nan"), float("inf")):
         args["commands"][0]["duration"] = duration
-        assert scaffold.parse(call("execute_commands", args), call_id="linked", thinking=True) is None
-    assert scaffold.parse(call("image_read", dict(file_path="/x.png", image_read_instruction="read")), call_id="x", thinking=True) is None
+        assert parse(call("execute_commands", args)) is None
+    assert parse(call("image_read", dict(file_path="/x.png", image_read_instruction="read"))) is None
 
 
 def test_image_helper_output_is_conditioning_only():

@@ -11,7 +11,7 @@ from self_summarization_agent.generation import GenerationResult, VLLMGenerator,
 from self_summarization_agent.models import Message
 from self_summarization_agent.prompts import ConversationPrompt, build_initial_messages, format_compacted_summary, format_tool_response
 from self_summarization_agent.runtime import EpisodeRuntime
-from self_summarization_agent.token_renderer import QwenAgentTokenRenderer, UnsupportedTokenBoundary, parse_native_completion
+from self_summarization_agent.token_renderer import QwenAgentTokenRenderer, UnsupportedTokenBoundary, native_call_id
 from self_summarization_agent.token_stream import IntervalTokenLedger, TokenRequest
 from self_summarization_agent.trajectory import build_rollout_native_training_cache, extract_trainable_samples, _extract_collection_tokens
 
@@ -19,23 +19,27 @@ from self_summarization_agent.trajectory import build_rollout_native_training_ca
 class Tokenizer:
     """Atomic ChatML seams plus a deliberately noncanonical sampled token."""
     chat_template = load_chat_template(INITIAL_TEMPLATE_PATH)
-    special = {"<|im_start|>": 1, "<|im_end|>": 2}
+    special = {"<|im_start|>": 1, "<|im_end|>": 2, "<think>": 4, "</think>": 5,
+               "<tool_call>": 6, "</tool_call>": 7}
 
     def __init__(self):
         self.template_calls = 0
+        self.special_pattern = re.compile("(" + "|".join(map(re.escape, self.special)) + ")")
 
     def encode(self, text, add_special_tokens=False):
         assert "sampled-only-reason" not in text, "Historical assistant content was re-encoded"
         ids = []
-        for part in re.split(r"(<\|im_start\|>|<\|im_end\|>)", text):
+        for part in self.special_pattern.split(text):
             ids.extend([self.special[part]] if part in self.special else [ord(c) + 100 for c in part])
         return ids
 
     def decode(self, ids, skip_special_tokens=False):
-        return "".join({1: "<|im_start|>", 2: "<|im_end|>", 999999: "sampled-only-reason"}.get(i, chr(i - 100) if 100 <= i < 999999 else "") for i in ids)
+        special = {v: k for k, v in self.special.items()}
+        special[999999] = "sampled-only-reason"
+        return "".join(special.get(i, chr(i - 100) if 100 <= i < 999999 else "") for i in ids)
 
     def convert_ids_to_tokens(self, i):
-        return {1: "<|im_start|>", 2: "<|im_end|>"}[i]
+        return {v: k for k, v in self.special.items()}[i]
 
     def get_vocab(self):
         return self.special
@@ -50,6 +54,8 @@ class Tokenizer:
 
 
 class ThinkingTokenizer(Tokenizer):
+    special = {k: v for k, v in Tokenizer.special.items() if k != "</think>"}
+
     # § in a scripted sample is one control ID. Literal "</think>" uses ordinary IDs.
     def get_vocab(self):
         return {**super().get_vocab(), "</think>": ord("§") + 100}
@@ -82,7 +88,6 @@ class TokenModel:
             ids = [999999] + self.tokenizer.encode(text)
             result = GenerationResult(self.tokenizer.decode(ids), list(request.prompt_token_ids), ids,
                                       token_logprobs=[-0.25] * len(ids), token_logprobs_mode="full_vocab_raw_logprobs",
-                                      message=parse_native_completion(self.tokenizer.decode(ids)) if self.supports_native_tools else None,
                                       finish_reason="stop")
             results.append(result)
             self.results.append(result)
@@ -296,6 +301,23 @@ def test_lineage_preflight_rejects_changed_dataset_split(tmp_path, field, value)
         validate_artifact_lineage([path], config=config, checkpoint=tmp_path)
 
 
+@pytest.mark.parametrize("backend,native,tracks_parser", [
+    ("vllm_offline", False, False), ("vllm_offline", True, True), ("openai_compatible", False, True),
+])
+def test_native_collection_profile_tracks_parser_version(tmp_path, monkeypatch, backend, native, tracks_parser):
+    from types import SimpleNamespace
+    from self_summarization_agent import collection_contract
+
+    config = SimpleNamespace(
+        model=SimpleNamespace(chat_template_path=INITIAL_TEMPLATE_PATH, enable_thinking=True),
+        rollout=SimpleNamespace(backend=backend, browsecomp_native_tools=native),
+    )
+    original = collection_contract.collection_profile_id(config, tmp_path)
+    monkeypatch.setattr(collection_contract, "version", lambda name: "different-version")
+    resumed = collection_contract.collection_profile_id(config, tmp_path, existing_id=original)
+    assert (original != resumed) == tracks_parser
+
+
 def test_resume_accepts_the_same_collection_settings_after_template_retirement(tmp_path, monkeypatch):
     from hashlib import sha256
     from types import SimpleNamespace
@@ -501,7 +523,8 @@ def test_multiple_native_calls_complete_one_round_before_the_next_generation(sum
     assert "docid" in document_parameters["properties"]
     assert [tool["role"] for tool in tools] == ["tool"] * 3
     call_ids = [call["id"] for call in assistant["tool_calls"]]
-    assert call_ids == [call.id for call in model.results[0].message.tool_calls]
+    first_id = native_call_id(model.results[0].prompt_token_ids, model.results[0].completion_token_ids)
+    assert call_ids == [first_id, f"{first_id}_2", f"{first_id}_3"]
     assert len(set(call_ids)) == 3
     assert [tool["tool_call_id"] for tool in tools] == call_ids
     assert tools[0]["content"] == "fact"
@@ -807,7 +830,7 @@ def test_native_tool_round_and_summary_keep_linked_messages(compact):
 
 @pytest.mark.parametrize("summary", [
     SUMMARY.removesuffix("<|im_end|>"),
-    "</thinking>" + SUMMARY,
+    SUMMARY.replace("</think>", "</thinking>"),
     native_call("search", "query", "q"),
 ])
 def test_native_malformed_summary_keeps_raw_sample_and_terminates(summary):
@@ -823,13 +846,15 @@ def test_native_malformed_summary_keeps_raw_sample_and_terminates(summary):
 
 @pytest.mark.parametrize(("sample", "status", "expected"), [
     ("Write </think> then <summary></summary> tags.\n§\n<summary>evidence</summary>",
-     "completed", "evidence"),
+     "empty_summary", None),
     ("§<summary>literal </think> in evidence</summary>", "completed", "literal </think> in evidence"),
     ("§<summary> </summary><summary>later</summary>", "empty_summary", None),
-    ("Quoted </think> then <summary>still thinking</summary>", "malformed_tool_call", None),
-    ("§<summary>first</summary>§<summary>second</summary>", "malformed_tool_call", None),
+    ("Quoted </think> then <summary>visible</summary>", "completed", "visible"),
+    ("§<summary>first</summary>§<summary>second</summary>", "completed", "first"),
+    ("Earlier </thinking> typo§plain evidence quoting </Think>", "completed", "plain evidence quoting </Think>"),
+    ("No close <summary>reasoning only</summary>", "malformed_tool_call", None),
 ])
-def test_native_summary_uses_the_sampled_thinking_boundary(sample, status, expected):
+def test_native_summary_uses_qwen_visible_content(sample, status, expected):
     search = native_call("search", "query", "q").replace("</think>", "§", 1)
     finish = native_call("finish", "answer", "done").replace("</think>", "§", 1)
     model = TokenModel([search, sample + "<|im_end|>", finish], native=True)
@@ -845,7 +870,7 @@ def test_native_summary_uses_the_sampled_thinking_boundary(sample, status, expec
         assert len(result.trajectory_records) == 1
         assert not result.summary_turns
     else:
-        assert summary["thinking"] == "sampled-only-reason" + sample.split("§")[0].strip()
+        assert summary["thinking"] == model.results[1].text.partition("</think>")[0].strip()
         assert summary["summary"] == expected
         successor = result.trajectory_records[1]["messages"]
         assert successor[:2] == archived["messages"][:2]
@@ -853,15 +878,18 @@ def test_native_summary_uses_the_sampled_thinking_boundary(sample, status, expec
 
 
 @pytest.mark.parametrize("forced", [False, True], ids=["action", "forced_answer"])
-@pytest.mark.parametrize(("thinking", "anomaly"), [
-    ("Quoted </think> before the real boundary.§", None),
-    ("Only an ordinary </think>", "unclosed_thinking"),
-    ("Two sampled closes§§", "ambiguous_thinking_boundary"),
-    ("Wrong close</thinking>", "wrongly_closed_thinking"),
+@pytest.mark.parametrize(("thinking", "expected_reasoning", "visible_prefix"), [
+    ("Quoted </think> before the real boundary.§", "Quoted ", "before the real boundary.</think>"),
+    ("Only an ordinary </think>", "Only an ordinary ", ""),
+    ("Two sampled closes§§", "Two sampled closes", "</think>"),
+    ("Wrong closer in reasoning </thinking>§", "Wrong closer in reasoning </thinking>", ""),
+    ("§Visible typo </Think> ", "", "Visible typo </Think> "),
+    ("No close", None, None),
+    ("Only a typo </thinking>", None, None),
 ])
-def test_native_call_uses_sampled_thinking_boundary(forced, thinking, anomaly):
-    call = (native_call("finish", "answer", "a literal </think> in the answer") if forced
-            else native_call("search", "query", "a literal </think> in the query"))
+def test_native_call_uses_qwen_visible_content(forced, thinking, expected_reasoning, visible_prefix):
+    value = "a literal </think> in the argument" if expected_reasoning is not None else "hidden"
+    call = native_call("finish", "answer", value) if forced else native_call("search", "query", value)
     sample = thinking + "I have enough information for this step.\n" + call.removeprefix("</think>")
     finish = native_call("finish", "answer", "done").replace("</think>", "§", 1)
     model = TokenModel([sample, finish], native=True)
@@ -874,21 +902,21 @@ def test_native_call_uses_sampled_thinking_boundary(forced, thinking, anomaly):
     turn = next(t for t in result.turn_records if "completion" in t)
     assert turn["completion"] == model.results[0].text
     assert turn["generation_kind"] == ("forced_answer" if forced else "action")
-    if anomaly:
+    assert not any(t["kind"] == "format_anomaly" for t in result.turn_records)
+    if expected_reasoning is None:
         assert result.status == "malformed_tool_call"
-        assert [t["anomaly"] for t in result.turn_records if t["kind"] == "format_anomaly"] == [anomaly]
         assert result.tool_call_counts["search"] == 0
         assert result.final_answer is None
         assert len(model.requests) == 1
     else:
         assert result.status == "completed"
         message = turn["assistant_message"]
-        assert message["reasoning_content"] == "sampled-only-reason" + thinking.removesuffix("§")
-        assert message["content"] == "I have enough information for this step."
+        assert message["reasoning_content"] == "sampled-only-reason" + expected_reasoning
+        assert message["content"] == visible_prefix + "I have enough information for this step."
         if forced:
-            assert result.final_answer == "a literal </think> in the answer"
+            assert result.final_answer == value
         else:
-            assert message["tool_calls"][0]["function"]["arguments"] == {"query": "a literal </think> in the query"}
+            assert message["tool_calls"][0]["function"]["arguments"] == {"query": value}
             assert result.tool_call_counts["search"] == 1
             assert record["messages"][3]["tool_call_id"] == message["tool_calls"][0]["id"]
             assert list(model.requests[1].prompt_token_ids[:len(first["full_token_ids"])]) == first["full_token_ids"]
@@ -976,13 +1004,7 @@ def test_vllm_adapter_submits_ids_and_preserves_raw_sampled_logprobs(native):
     assert result.token_logprobs == [-0.2] * len(ids)
     assert result.token_logprobs_mode == "full_vocab_raw_logprobs"
     assert result.text == "sampled-only-reason" + sample.replace("§", "</think>")
-    if native:
-        call, = result.message.tool_calls
-        assert call.name == "search" and call.arguments == {"query": "q"} and call.id
-        assert result.message.reasoning_content == "sampled-only-reasonQuoted </think> in reasoning."
-        assert result.message.content == "I will search."
-    else:
-        assert result.message is None
+    assert result.message is None
 
 
 def test_offline_native_controls_apply_per_request(monkeypatch):
@@ -1016,7 +1038,8 @@ def test_offline_native_controls_apply_per_request(monkeypatch):
         assert re.fullmatch(regex, expected) and not re.fullmatch(regex, search)
 
 
-def test_api_adapter_uses_completions_tokens_and_controls():
+@pytest.mark.parametrize("location", ["choice", "response", "both", "conflict", "missing"])
+def test_api_adapter_uses_completions_tokens_and_controls(location):
     from types import SimpleNamespace
     generator = OpenAICompatibleGenerator.__new__(OpenAICompatibleGenerator)
     generator.tokenizer = Tokenizer()
@@ -1030,15 +1053,28 @@ def test_api_adapter_uses_completions_tokens_and_controls():
     seen = []
     def create(**kwargs):
         seen.append(kwargs)
-        return {"prompt_token_ids": kwargs["prompt"], "choices": [{"token_ids": generator.tokenizer.encode(SUMMARY), "finish_reason": "stop"}]}
+        choice = {"token_ids": generator.tokenizer.encode(SUMMARY), "finish_reason": "stop"}
+        response = {"choices": [choice]}
+        if location in {"choice", "both", "conflict"}:
+            choice["prompt_token_ids"] = kwargs["prompt"]
+        if location in {"response", "both", "conflict"}:
+            response["prompt_token_ids"] = [1, 2] if location == "conflict" else kwargs["prompt"]
+        return response
     generator.client = SimpleNamespace(completions=SimpleNamespace(create=create))
-    result = generator.generate_token_batch([TokenRequest((1, 999999, 2), generation_kind="summary", max_new_tokens=8)])[0]
+    requests = [TokenRequest((1, 999999, 2), generation_kind="summary", max_new_tokens=8)]
+    if location in {"conflict", "missing"}:
+        with pytest.raises(RuntimeError, match="prompt"):
+            generator.generate_token_batch(requests)
+        return
+    result, = generator.generate_token_batch(requests)
     assert seen[0]["prompt"] == [1, 999999, 2]
     assert "messages" not in seen[0]
     assert seen[0]["extra_body"]["return_token_ids"] is True
     assert seen[0]["extra_body"]["add_special_tokens"] is False
     assert "<summary>" in seen[0]["extra_body"]["structured_outputs"]["regex"]
-    assert result.message.content == "<summary>evidence</summary>"
+    assert result.message is None
+    assert result.text == SUMMARY
+    assert result.completion_token_ids == generator.tokenizer.encode(SUMMARY)
 
 
 def test_cache_identity_mismatch_is_rejected():
@@ -1050,19 +1086,27 @@ def test_cache_identity_mismatch_is_rejected():
         extract_trainable_samples([record], result.turn_rewards)
 
 
-def test_native_parser_requires_the_prompt_opened_thinking_block_to_close():
-    from self_summarization_agent.token_renderer import parse_native_completion
-    assert parse_native_completion("<summary>unfinished thought</summary><|im_end|>",
-                                   require_thinking_close=True) is None
-    raw = "</think><tool_call><function=search><parameter=query>same query</parameter></function></tool_call><|im_end|>"
-    first = parse_native_completion(raw, require_thinking_close=True, call_id="round-1")
-    second = parse_native_completion(raw, require_thinking_close=True, call_id="round-2")
-    assert first.tool_calls[0].id != second.tool_calls[0].id
-    assert first.tool_calls[0].arguments == second.tool_calls[0].arguments
+@pytest.mark.parametrize("body,expected", [
+    ("<function=search><parameter=query>q", None),
+    ("<function=search><parameter=query>q</parameter><parameter=query>q2</parameter></function>", None),
+    ("<function=finish><parameter=answer> null </parameter></function>", "null"),
+])
+def test_native_parser_enforces_complete_arguments_and_literal_strings(body, expected):
+    sample = f"</think><tool_call>{body}</tool_call><|im_end|>"
+    model = TokenModel([sample], native=True)
+    result = runtime(model).run("q", "question")
+    assert result.status == ("malformed_tool_call" if expected is None else "completed")
+    assert result.final_answer == expected
+    assert result.tool_call_counts["search"] == 0
+    evidence = result.trajectory_records[0]["collection_tokens"]["generations"][0]
+    assert evidence["completion_token_ids"] == model.results[0].completion_token_ids
 
 
-def test_non_thinking_mode_compacts_without_a_sampled_thinking_close():
-    model = TokenModel([SEARCH.replace("</think>", ""), SUMMARY.replace("</think>", ""), FINISH.replace("</think>", "")])
+@pytest.mark.parametrize("native", [False, True])
+def test_non_thinking_mode_compacts_without_a_sampled_thinking_close(native):
+    search = native_call("search", "query", "q") if native else SEARCH
+    finish = native_call("finish", "answer", "done") if native else FINISH
+    model = TokenModel([s.removeprefix("</think>") for s in (search, SUMMARY, finish)], native=native)
     model.enable_thinking = False
     result = runtime(model, context_threshold_tokens=1).run("q", "question")
     assert result.status == "completed"

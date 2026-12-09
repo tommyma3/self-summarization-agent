@@ -17,7 +17,7 @@ from self_summarization_agent.chat_template import configure_tokenizer_chat_temp
 from self_summarization_agent.models import Message, ToolCall
 from self_summarization_agent.prompts import ConversationPrompt, serialize_messages
 from self_summarization_agent.token_stream import FULL_VOCAB_LOGPROBS, GRAMMAR_MASKED_LOGPROBS, TokenRequest
-from self_summarization_agent.token_renderer import SUMMARY_BODY_REGEX, MalformedThinking, QwenAgentTokenRenderer, native_call_id, parse_native_body
+from self_summarization_agent.token_renderer import SUMMARY_BODY_REGEX, QwenAgentTokenRenderer
 
 
 class TextGenerator(Protocol):
@@ -58,13 +58,6 @@ class TokenInputGenerator:
 
     def create_token_renderer(self) -> QwenAgentTokenRenderer:
         return self._token_renderer
-
-    def _native_routing_message(self, raw: str, prompt_ids: list[int], ids: list[int]) -> Message | None:
-        try:
-            reasoning, body = self._token_renderer.split_sampled_thinking(raw, ids)
-        except MalformedThinking:
-            return None
-        return parse_native_body(body, reasoning=reasoning, call_id=native_call_id(prompt_ids, ids))
 
 
 def _object_payload(value: Any) -> dict[str, Any]:
@@ -338,13 +331,19 @@ class OpenAICompatibleGenerator(TokenInputGenerator):
         if not isinstance(choices, list) or len(choices) != 1:
             raise RuntimeError("TITO requires exactly one completion choice")
         choice = _object_payload(choices[0])
-        prompt_ids = _required_int_list(response.get("prompt_token_ids"), field_name="prompt_token_ids")
+        # vLLM /completions reports the exact input per choice. Other compatible
+        # servers report it on the response. Verify both when both are supplied.
+        reported = response.get("prompt_token_ids")
+        per_choice = choice.get("prompt_token_ids")
+        prompt_ids = _required_int_list(per_choice if per_choice is not None else reported,
+                                        field_name="prompt_token_ids")
+        if reported is not None and _required_int_list(reported, field_name="prompt_token_ids") != prompt_ids:
+            raise RuntimeError("Token endpoint reported conflicting prompt IDs")
         ids = _required_int_list(choice.get("token_ids"), field_name="completion token_ids")
         if prompt_ids != list(request.prompt_token_ids):
             raise RuntimeError("Token endpoint changed the submitted prompt IDs")
         raw = self.tokenizer.decode(ids, skip_special_tokens=False)
         return GenerationResult(text=raw, prompt_token_ids=prompt_ids, completion_token_ids=ids,
-                                message=self._native_routing_message(raw, prompt_ids, ids),
                                 finish_reason=choice.get("finish_reason"))
 
     def generate_token_batch(self, requests: list[TokenRequest]) -> list[GenerationResult]:
@@ -596,10 +595,8 @@ class VLLMGenerator(TokenInputGenerator):
         ids = _required_int_list(list(completion.token_ids), field_name="completion token_ids")
         logprobs = _extract_completion_token_logprobs(completion)
         raw = self.tokenizer.decode(ids, skip_special_tokens=False)
-        message = (self._native_routing_message(raw, prompt_ids, ids)
-                   if self.supports_native_tools else None)
         return GenerationResult(
-            text=raw, message=message,
+            text=raw,
             prompt_token_ids=prompt_ids, completion_token_ids=ids,
             token_logprobs=logprobs, token_logprobs_mode=mode if logprobs is not None else None,
             cumulative_logprob=getattr(completion, "cumulative_logprob", None),

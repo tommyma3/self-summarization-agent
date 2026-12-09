@@ -3,14 +3,14 @@ import logging
 import re
 import time
 from dataclasses import dataclass, field, replace
-from typing import Any, Callable, Iterable, Iterator, Protocol
+from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Protocol
 
 LOGGER = logging.getLogger(__name__)
 
 from self_summarization_agent.backend import BrowseCompBackend, SearchResult
 from self_summarization_agent.benchmarks.base import AgentScaffold
 from self_summarization_agent.context import ContextManager
-from self_summarization_agent.models import EpisodeState, Message, RuntimeResult, ToolCall
+from self_summarization_agent.models import EpisodeState, Message, RuntimeResult
 from self_summarization_agent.prompts import (
     ACTION_TOOLS,
     DOCUMENT_ID_ARGUMENT,
@@ -36,9 +36,13 @@ from self_summarization_agent.trajectory import (
 )
 from self_summarization_agent.token_stream import IntervalTokenLedger, TokenRequest
 from self_summarization_agent.token_renderer import (
-    SUMMARY_BODY_REGEX, THINK_CLOSE_TOKEN, MalformedThinking, UnsupportedTokenBoundary,
-    classify_thinking_closure, native_call_id, parse_native_body, recover_json_call,
+    SUMMARY_BODY_REGEX, MalformedThinking, UnsupportedTokenBoundary,
+    classify_thinking_closure, native_call_id, recover_json_call,
 )
+
+
+if TYPE_CHECKING:
+    from self_summarization_agent.native_routing import NativeTurnParser
 
 
 _JSON_DECODER = json.JSONDecoder()
@@ -49,9 +53,10 @@ _SUMMARY_BLOCK_RE = re.compile(
     flags=re.IGNORECASE | re.DOTALL,
 )
 _SUMMARY_PROTOCOL_MARKUP = re.compile(
-    r"<\s*/?\s*(?:summary|analysis|think(?:ing)?|tool_call|function|parameter|search|document|answer)\b|<\|",
+    r"<\s*/?\s*(?:summary|analysis|tool_call|function|parameter|search|document|answer)\b|<\|",
     re.IGNORECASE,
 )
+_SUMMARY_THINK_MARKUP = re.compile(r"<\s*/?\s*think(?:ing)?\b", re.IGNORECASE)
 _ACTION_TAGS = ("search", "document", "answer")
 _ACTION_OPEN_RE = {
     tag: re.compile(rf"<\s*{tag}\s*>", flags=re.IGNORECASE) for tag in _ACTION_TAGS
@@ -236,7 +241,7 @@ def extract_summary_output(raw_output: str) -> SummaryExtraction | None:
                                               reasoning_content=extracted.thinking))
 
 
-def extract_structured_summary(message: Message) -> SummaryExtraction | None:
+def extract_structured_summary(message: Message, *, qwen_parsed: bool = False) -> SummaryExtraction | None:
     if message.tool_calls:
         return None
     body = message.content.strip().removesuffix("<|im_end|>").strip()
@@ -247,6 +252,8 @@ def extract_structured_summary(message: Message) -> SummaryExtraction | None:
     else:
         # Only visible prose can be a fallback. A partial wrapper, role delimiter
         # or proposed action is still a protocol error on this tools-disabled turn.
+        if not qwen_parsed and _SUMMARY_THINK_MARKUP.search(body):
+            return None
         if not body or _SUMMARY_PROTOCOL_MARKUP.search(body) or recover_json_call(body) is not None:
             return None
     return SummaryExtraction(thinking=(message.reasoning_content or "").strip(), summary=body)
@@ -386,6 +393,7 @@ class EpisodeRuntime:
     scaffold: AgentScaffold | None = None
     max_compactions: int | None = None
     force_answer_at_compaction_limit: bool = False
+    native_parser: "NativeTurnParser | None" = field(init=False, default=None)
     token_renderer: Any = field(init=False, default=None)
     collection_metrics: dict[str, float] = field(init=False, default_factory=dict)
 
@@ -409,6 +417,12 @@ class EpisodeRuntime:
                 self.token_renderer.tokenizer, enable_thinking=self.token_renderer.enable_thinking,
                 native_tools=True, scaffold_fingerprint=self.scaffold.fingerprint,
                 forced_control=self.scaffold.forced_control, summary_control=self.scaffold.summary_control)
+
+        if self.token_renderer is not None and self._uses_native_tools:
+            from self_summarization_agent.native_routing import NativeTurnParser
+            self.native_parser = NativeTurnParser(
+                self.token_renderer.tokenizer, enable_thinking=self.token_renderer.enable_thinking,
+                scaffold=self.scaffold)
 
     def _initialize_ledger(self, active: _ActiveEpisode) -> None:
         if self.token_renderer is not None:
@@ -1448,7 +1462,8 @@ class EpisodeRuntime:
         ids = output.completion_token_ids
         assert ids is not None and output.prompt_token_ids is not None  # Committed ledger evidence.
         try:
-            reasoning, body = renderer.split_sampled_thinking(output.text, ids)
+            if self.native_parser is None:
+                reasoning, body = renderer.split_sampled_thinking(output.text, ids)
             renderer.validate_completion_boundary(ids, output.finish_reason)
         except MalformedThinking as exc:
             active.turn_records.append({"kind": "format_anomaly", "query_id": active.state.query_id,
@@ -1457,27 +1472,20 @@ class EpisodeRuntime:
         except UnsupportedTokenBoundary:
             return None
 
-        if self.scaffold is not None:
-            # The scaffold parser accepts a full turn. Anchor its routing view at
-            # the verified boundary so a quoted delimiter cannot split reasoning.
-            text = THINK_CLOSE_TOKEN + body if reasoning is not None else body
-            message = self.scaffold.parse(text, call_id=native_call_id(output.prompt_token_ids, ids),
-                                          thinking=reasoning is not None)
-            return replace(message, reasoning_content=reasoning) if message is not None else None
-        if self._uses_native_tools:
-            message = parse_native_body(body, reasoning=reasoning, call_id=native_call_id(output.prompt_token_ids, ids))
-            if message and message.tool_calls and output.message:
-                # A backend may supply its own linked IDs. Only carry them over
-                # when its calls agree with the sampled payload in order.
-                supplied = output.message.tool_calls
-                if len(supplied) == len(message.tool_calls) and all(
-                    call.name == parsed.name and call.arguments == parsed.arguments
-                    for call, parsed in zip(supplied, message.tool_calls)
-                ):
-                    for call, parsed in zip(supplied, message.tool_calls):
-                        parsed.id = call.id
-            return message
-        return Message(role="assistant", content=body, reasoning_content=reasoning)
+        if self.native_parser is None:
+            return Message(role="assistant", content=body, reasoning_content=reasoning)
+        message = self.native_parser.parse(output.text, call_id=native_call_id(output.prompt_token_ids, ids))
+        if message and message.tool_calls and output.message:
+            # A backend may supply its own linked IDs. Only carry them over
+            # when its calls agree with the sampled payload in order.
+            supplied = output.message.tool_calls
+            if len(supplied) == len(message.tool_calls) and all(
+                call.name == parsed.name and call.arguments == parsed.arguments
+                for call, parsed in zip(supplied, message.tool_calls)
+            ):
+                for call, parsed in zip(supplied, message.tool_calls):
+                    parsed.id = call.id
+        return message
 
     def _apply_summary_output(
         self,
@@ -1507,7 +1515,8 @@ class EpisodeRuntime:
         summary_message = generated_output.message
         if active.token_ledger is not None:
             summary_message = self._parse_token_message(active, generated_output)
-            summary_extraction = extract_structured_summary(summary_message) if summary_message is not None else None
+            summary_extraction = (extract_structured_summary(summary_message, qwen_parsed=self.native_parser is not None)
+                                  if summary_message is not None else None)
         elif self._uses_native_tools and summary_message is not None:
             summary_extraction = extract_structured_summary(summary_message)
         else:
@@ -1535,7 +1544,7 @@ class EpisodeRuntime:
         retired_count = active.interval_round_count
         interval_messages = list(prompt.messages) if isinstance(prompt, ConversationPrompt) else list(state.messages)
         recorded_message = generated_output.message
-        if recorded_message is not None and summary_extraction is not None:
+        if summary_extraction is not None and (self.native_parser is not None or recorded_message is not None):
             recorded_message = summary_message
         interval_messages.append(recorded_message or Message(role="assistant", content=generated_summary))
         self._finalize_trajectory(
