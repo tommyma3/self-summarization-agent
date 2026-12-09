@@ -3,14 +3,19 @@
 import torch
 
 
-def local_prediction_indices(input_offsets, response_mask, shard_length, shard_rank):
-    """Map retained response targets to their causal predictors on this SP rank."""
+def packed_policy_indices(input_offsets, response_mask):
+    """Return matching target and causal predictor indices in the two packed layouts."""
     response_offsets = response_mask.offsets()
     selected = response_mask.values().nonzero().flatten()
     rows = torch.searchsorted(response_offsets[1:], selected, right=True)
     # Each response ends at the interval end. Its first target is predicted
     # by the final prompt token, including when the prompt has only one token.
-    positions = selected + (input_offsets[1:] - response_offsets[1:] - 1)[rows]
+    return selected, selected + (input_offsets[1:] - response_offsets[1:] - 1)[rows]
+
+
+def local_prediction_indices(input_offsets, response_mask, shard_length, shard_rank):
+    """Map retained response targets to their causal predictors on this SP rank."""
+    _, positions = packed_policy_indices(input_offsets, response_mask)
     local = positions - shard_length * shard_rank
     return local[(local >= 0) & (local < shard_length)]
 

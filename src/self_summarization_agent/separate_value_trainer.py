@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from collections import defaultdict
+from contextlib import contextmanager, nullcontext
 from dataclasses import asdict, dataclass
 from functools import cache, wraps
 from pathlib import Path
@@ -82,6 +83,30 @@ class SeparateValueForward(torch.nn.Module):
         return self.head(states) if summary_mask is None else self.head(states, summary_mask)
 
 
+class _CriticDataParallel(torch.nn.DataParallel):
+    """Reuse read-only model replicas for one hierarchical evaluation pass."""
+
+    _frozen_replicas = None
+
+    @contextmanager
+    def frozen_weights(self):
+        self._frozen_replicas = []
+        try:
+            yield
+        finally:
+            self._frozen_replicas = None
+
+    def replicate(self, module, device_ids):
+        if self._frozen_replicas is None:
+            return super().replicate(module, device_ids)
+        # DataParallel scatters to a prefix of its device list. A short last
+        # batch can use a subset of the replicas from the preceding batch.
+        if len(self._frozen_replicas) < len(device_ids):
+            self._frozen_replicas.clear()
+            self._frozen_replicas = super().replicate(module, device_ids)
+        return self._frozen_replicas[:len(device_ids)]
+
+
 class SeparateValueTrainer(TokenValueTrainerMixin):
     def __init__(self, source, actor_path, config, *, dtype="bfloat16", device="cuda:0",
                  activation_checkpointing=True, resume=False, progress_path=None,
@@ -158,7 +183,7 @@ class SeparateValueTrainer(TokenValueTrainerMixin):
             if fla_cache is not None:
                 _guard_fla_autotuners(fla_cache.CachedAutotuner)
             self._value_devices = list(range(count))
-            self._value_forward = torch.nn.DataParallel(self._value_forward, device_ids=self._value_devices)
+            self._value_forward = _CriticDataParallel(self._value_forward, device_ids=self._value_devices)
         self.optimizer = torch.optim.AdamW([
             {"params": list(self.model.parameters()), "lr": config.learning_rate},
             {"params": list(self.head.parameters()), "lr": config.head_learning_rate or config.learning_rate},
@@ -178,6 +203,15 @@ class SeparateValueTrainer(TokenValueTrainerMixin):
         if self.device.type == "cuda":
             for device in self._value_devices:
                 torch.cuda.synchronize(device)
+
+    def _evaluation_replicas(self):
+        # Only reuse a backbone whose eval forwards leave its buffers fixed.
+        config = self.model.config
+        if (self.hierarchical and isinstance(self._value_forward, _CriticDataParallel)
+                and config.model_type == "qwen3_5_text"
+                and (getattr(config, "rope_parameters", None) or {}).get("rope_type") == "default"):
+            return self._value_forward.frozen_weights()
+        return nullcontext()
 
     def kernel_diagnostics(self):
         module = sys.modules[type(self.model).__module__]

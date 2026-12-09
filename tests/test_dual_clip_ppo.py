@@ -90,6 +90,34 @@ def test_masked_nonfinite_padding_does_not_affect_loss_or_gradients(worker):
     torch.testing.assert_close(gradient[~mask], torch.zeros(2))
 
 
+@pytest.mark.parametrize("all_masked", [False, True])
+def test_packed_policy_loss_matches_independent_causal_slices(worker, all_masked):
+    def packed(rows):
+        return torch.nested.as_nested_tensor(rows, layout=torch.jagged)
+
+    # Full intervals have prompt lengths 1, 3 and 2. The third row is padding.
+    masks = [torch.tensor(row) for row in [[True, False, True], [True, True], [False]]]
+    if all_masked:
+        masks = [torch.zeros_like(row) for row in masks]
+    old = [torch.tensor(row) for row in [[-2., 0., -1.], [-1., -4.], [0.]]]
+    advantages = [torch.tensor(row) for row in [[-0.3, 0., 0.], [0.5, -0.7], [0.]]]
+    data = _Batch(response_mask=packed(masks), old_log_probs=packed(old), advantages=packed(advantages),
+                  batch_num_tokens=17, dp_size=2)
+    values = torch.linspace(-4, -0.5, 12).requires_grad_()
+    logprobs = torch.nested.nested_tensor_from_jagged(values, torch.tensor([0, 4, 9, 12]))
+    config = SimpleNamespace(clip_ratio=0.2)
+    actual, metrics = worker.fixed_advantage_ppo_loss(config, {"log_probs": logprobs}, data)
+    oracle = values.detach().clone().requires_grad_()
+    dense = _batch(torch.cat(old), torch.cat(advantages), torch.cat(masks))
+    dense.update(batch_num_tokens=17, dp_size=2)
+    expected, reference = worker.fixed_advantage_ppo_loss(
+        config, {"log_probs": torch.cat((oracle[:3], oracle[6:8], oracle[10:11]))}, dense)
+    torch.testing.assert_close(actual, expected)
+    torch.testing.assert_close(torch.autograd.grad(actual, values)[0], torch.autograd.grad(expected, oracle)[0])
+    for name in reference:
+        torch.testing.assert_close(metrics[name].aggregate(), reference[name].aggregate())
+
+
 @pytest.mark.parametrize("clip_ratio_c", [0.0, 1.0, float("nan")])
 def test_invalid_dual_clip_bound_is_rejected(worker, clip_ratio_c):
     with pytest.raises(ValueError, match="clip_ratio_c > 1"):

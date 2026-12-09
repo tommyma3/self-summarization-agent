@@ -42,14 +42,14 @@ def validate_token_samples(samples, max_sequence_length=None, *, require_referen
             and s.reference_logprobs_mode != FULL_VOCAB_LOGPROBS
         ):
             raise ValueError("Token MC requires raw rollout log probabilities")
-        positions = critic_token_positions(s)
+        mask = critic_token_mask(s)
         if (
             len(s.collection_assistant_token_mask) != len(s.collection_full_token_ids)
             or s.collection_assistant_token_mask[0]
             or any(type(m) is not bool for m in s.collection_assistant_token_mask)
             or any(type(t) is not int or t < 0 for t in s.collection_full_token_ids)
             or isinstance(s.reward, bool)
-            or (positions and positions[0] != s.state_prefix_length - 1)
+            or (any(mask) and mask.index(True) != s.state_prefix_length - 1)
             or s.input_ids[1:] != s.labels[:-1]
         ):
             raise ValueError("Invalid exact token ledger alignment or mask")
@@ -60,7 +60,7 @@ class TokenAdvantages:
     positions: tuple[int, ...]
     values: tuple[float, ...]
 
-    def dense(self, sample):
+    def validate(self, sample):
         if self.positions != token_positions(sample) or len(self.values) != len(
             self.positions
         ):
@@ -69,14 +69,17 @@ class TokenAdvantages:
             )
         if any(not math.isfinite(v) or abs(v) > 1 for v in self.values):
             raise ValueError("Token advantages must be finite and in [-1, 1]")
+
+    def dense(self, sample):
+        self.validate(sample)
         result = [0.0] * len(sample.labels)
         for p, v in zip(self.positions, self.values):
             result[p] = v
         return result
 
 
-def validate_token_advantages(samples, advantages, reward_profile=BINARY_REWARD):
-    validate_token_samples(samples, reward_profile=reward_profile)
+def validate_token_advantages(samples, advantages, reward_profile=BINARY_REWARD, *, max_sequence_length=None):
+    validate_token_samples(samples, max_sequence_length, reward_profile=reward_profile)
     keys = [sample_key(s) for s in samples]
     if len(set(keys)) != len(keys) or set(advantages) != set(keys):
         raise ValueError("Token advantages require complete unique interval keys")
@@ -85,7 +88,7 @@ def validate_token_advantages(samples, advantages, reward_profile=BINARY_REWARD)
         a = advantages[sample_key(s)]
         if not isinstance(a, TokenAdvantages):
             raise ValueError("Token mode requires explicit TokenAdvantages")
-        a.dense(s)
+        a.validate(s)
         result.append(a)
     return result
 

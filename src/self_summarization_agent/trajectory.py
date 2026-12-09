@@ -149,23 +149,21 @@ def _interval_state_kind(record: Mapping[str, object]) -> str:
 def _validate_int_list(value: Any, *, field_name: str, turn_id: str) -> list[int]:
     if not isinstance(value, list):
         raise ValueError(f"Trainable record {turn_id} has non-list {field_name}")
-    output: list[int] = []
-    for index, item in enumerate(value):
-        if not isinstance(item, int) or isinstance(item, bool):
-            raise ValueError(f"Trainable record {turn_id} has invalid {field_name}[{index}]")
-        output.append(item)
-    return output
+    # Exact JSON integers are the common case, especially for repeated generation prefixes.
+    if not set(map(type, value)) <= {int}:
+        for index, item in enumerate(value):
+            if not isinstance(item, int) or isinstance(item, bool):
+                raise ValueError(f"Trainable record {turn_id} has invalid {field_name}[{index}]")
+    return list(value)
 
 
 def _validate_bool_list(value: Any, *, field_name: str, turn_id: str) -> list[bool]:
     if not isinstance(value, list):
         raise ValueError(f"Trainable record {turn_id} has non-list {field_name}")
-    output: list[bool] = []
-    for index, item in enumerate(value):
-        if not isinstance(item, bool):
-            raise ValueError(f"Trainable record {turn_id} has invalid {field_name}[{index}]")
-        output.append(item)
-    return output
+    if not set(map(type, value)) <= {bool}:
+        index = next(i for i, item in enumerate(value) if type(item) is not bool)
+        raise ValueError(f"Trainable record {turn_id} has invalid {field_name}[{index}]")
+    return list(value)
 
 
 def _validate_float_list(value: Any, *, field_name: str, turn_id: str) -> list[float]:
@@ -607,6 +605,14 @@ def build_rollout_native_training_cache(
         return None
     if collection_tokens.get("version") not in {COLLECTION_TOKEN_VERSION, TITO_COLLECTION_VERSION}:
         return None
+    generations = collection_tokens.get("generations")
+    # A grammar-constrained turn forces a policy rescore for this interval.
+    # Avoid traversing every historical token array just to reject its logprobs.
+    if not isinstance(generations, list) or not generations or any(
+        not isinstance(generation, Mapping) or generation.get("logprobs_mode") != FULL_VOCAB_LOGPROBS
+        for generation in generations
+    ):
+        return None
     if collection_tokens.get("version") == TITO_COLLECTION_VERSION:
         try:
             _extract_collection_tokens({"collection_tokens": collection_tokens}, turn_id="native-cache")
@@ -614,12 +620,9 @@ def build_rollout_native_training_cache(
             return None
     full_token_ids = collection_tokens.get("full_token_ids")
     assistant_token_mask = collection_tokens.get("assistant_token_mask")
-    generations = collection_tokens.get("generations")
     if (
         not isinstance(full_token_ids, list)
         or not isinstance(assistant_token_mask, list)
-        or not isinstance(generations, list)
-        or not generations
         or len(full_token_ids) < 2
         or len(full_token_ids) != len(assistant_token_mask)
     ):
@@ -640,13 +643,9 @@ def build_rollout_native_training_cache(
     reference_logprobs = [0.0] * (len(full_token_ids) - 1)
     covered_assistant_positions: set[int] = set()
     for generation in generations:
-        if not isinstance(generation, Mapping):
-            return None
         prompt_ids = generation.get("prompt_token_ids")
         completion_ids = generation.get("completion_token_ids")
         completion_logprobs = generation.get("completion_token_logprobs")
-        if generation.get("logprobs_mode") != FULL_VOCAB_LOGPROBS:
-            return None
         if (
             not isinstance(prompt_ids, list)
             or not isinstance(completion_ids, list)

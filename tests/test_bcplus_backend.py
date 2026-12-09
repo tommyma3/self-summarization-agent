@@ -117,3 +117,37 @@ def test_backend_caches_truncated_documents(monkeypatch) -> None:
     assert backend.get_document("doc-1") == "one two"
     assert backend.get_document("doc-1") == "one two"
     assert searcher.document_calls == 1
+
+
+def test_worker_retries_only_transient_document_errors(monkeypatch):
+    from threading import Thread
+    import pytest
+    from self_summarization_agent.bcplus_backend import RetrievalWorkerClient
+    from self_summarization_agent.retrieval_worker import RetrievalWorkerHandler, RetrievalWorkerServer
+
+    class Searcher(DummySearcher):
+        calls = []
+
+        def get_document(self, doc_id):
+            self.calls.append(doc_id)
+            if doc_id == "missing":
+                return None
+            if self.calls.count(doc_id) == 1:
+                raise RuntimeError("temporary retrieval failure")
+            return {"text": "found"}
+
+    searcher = Searcher()
+    backend = RealBrowseCompBackend(searcher, snippet_max_tokens=None, document_max_tokens=None)
+    monkeypatch.setattr("self_summarization_agent.bcplus_backend.time.sleep", lambda delay: None)
+    with RetrievalWorkerServer(("127.0.0.1", 0), RetrievalWorkerHandler, backend) as server:
+        thread = Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            client = RetrievalWorkerClient(f"http://127.0.0.1:{server.server_port}")
+            with pytest.raises(RuntimeError, match="HTTP 404"):
+                client.get_document("missing")
+            assert client.get_document("exists") == "found"
+        finally:
+            server.shutdown()
+            thread.join()
+    assert searcher.calls == ["missing", "exists", "exists"]

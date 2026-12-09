@@ -19,6 +19,10 @@ from self_summarization_agent.config import RetrievalConfig
 LOGGER = logging.getLogger(__name__)
 
 
+class DocumentNotFoundError(KeyError):
+    """The retrieval index has no text for this document ID."""
+
+
 def _ensure_bc_plus_searcher_imports(bc_plus_root: str | Path) -> None:
     searcher_root = str(Path(bc_plus_root) / "searcher")
     if searcher_root not in sys.path:
@@ -156,7 +160,7 @@ class RealBrowseCompBackend:
             return cached
         document = self.searcher.get_document(doc_id)
         if not document or "text" not in document:
-            raise KeyError(f"Document not found: {doc_id}")
+            raise DocumentNotFoundError(f"Document not found: {doc_id}")
         truncated = self._truncate_text(str(document["text"]), self.document_max_tokens)
         self._document_cache[doc_id] = truncated
         return truncated

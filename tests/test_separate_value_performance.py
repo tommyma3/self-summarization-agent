@@ -69,6 +69,35 @@ def test_concurrent_fla_dispatch_preserves_kernel_arguments():
         assert list(pool.map(dispatch, range(4))) == list(range(4))
 
 
+def test_hierarchical_eval_replica_lifetime(monkeypatch):
+    from self_summarization_agent.separate_value_trainer import _CriticDataParallel
+
+    copies = []
+
+    def replicate(self, module, devices):
+        copies.append(list(devices))
+        return [deepcopy(module) for _ in devices]
+
+    monkeypatch.setattr(torch.nn.DataParallel, "replicate", replicate)
+    # Exercise the same replica hook without a CUDA scatter/gather.
+    parallel = _CriticDataParallel.__new__(_CriticDataParallel)
+    torch.nn.Module.__init__(parallel)
+    head = torch.nn.Linear(1, 1)
+    with pytest.raises(RuntimeError, match="failed evaluation"), parallel.frozen_weights():
+        replicas = parallel.replicate(head, [0, 1])
+        assert parallel.replicate(head, [0]) == replicas[:1]
+        assert parallel.replicate(head, [0, 1]) == replicas
+        raise RuntimeError("failed evaluation")
+    with torch.no_grad():
+        head.weight.add_(1)
+    training_copy = parallel.replicate(head, [0])[0]
+    with parallel.frozen_weights():
+        fresh = parallel.replicate(head, [0, 1])
+        assert fresh[0] is not training_copy
+        torch.testing.assert_close(fresh[1].weight, head.weight)
+    assert copies == [[0, 1], [0], [0, 1]]
+
+
 @pytest.mark.skipif(not torch.cuda.is_available() or not torch.cuda.is_bf16_supported(including_emulation=False),
                     reason="requires CUDA bf16 Qwen kernels")
 @torch.random.fork_rng(devices=[0])

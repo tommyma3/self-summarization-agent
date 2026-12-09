@@ -88,7 +88,7 @@ class TokenValueTrainerMixin:
         try:
             self.model.eval()
             self.head.eval()
-            with torch.random.fork_rng(devices=devices), torch.inference_mode():
+            with torch.random.fork_rng(devices=devices), torch.inference_mode(), self._evaluation_replicas():
                 eligible = [i for i, p in enumerate(prepared.positions) if p]
                 for indices in self._batches(
                     prepared, eligible, self.config.eval_prefix_microbatch_size or 1
@@ -126,14 +126,17 @@ class TokenValueTrainerMixin:
         if self.hierarchical:
             if decision_targets is None or set(decision_targets) != {sample_key(s) for s in samples}:
                 raise ValueError("Missing frozen generation targets")
-            targets = []
+            flat_targets = []
+            counts = []
             for s, positions in zip(samples, prepared.positions):
                 values = decision_targets[sample_key(s)]
                 if len(values) != len(positions):
                     raise ValueError("Frozen targets must cover every decision")
-                targets.append(nearest_bin_indices(
-                    torch.tensor(values, dtype=torch.float64), self.config.num_bins, self.config.reward_profile
-                ))
+                flat_targets.extend(values)
+                counts.append(len(values))
+            labels = nearest_bin_indices(torch.tensor(flat_targets, dtype=torch.float64),
+                                         self.config.num_bins, self.config.reward_profile)
+            targets = labels.split(counts)
         prepare_seconds = time.monotonic() - started
         rollouts = {}
         for i, s in enumerate(samples):

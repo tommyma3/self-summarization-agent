@@ -9,7 +9,7 @@ from pathlib import Path
 import threading
 from typing import Any
 
-from self_summarization_agent.bcplus_backend import build_direct_backend
+from self_summarization_agent.bcplus_backend import DocumentNotFoundError, build_direct_backend
 from self_summarization_agent.config import load_train_config, parse_cli_overrides
 
 
@@ -103,6 +103,9 @@ class RetrievalWorkerHandler(BaseHTTPRequestHandler):
                 threading.Thread(target=self.server.shutdown, daemon=True).start()
                 return
             self._write_json({"error": "not_found"}, status=404)
+        except DocumentNotFoundError as exc:
+            # A repeated lookup of the same ID in this index cannot succeed.
+            self._write_json({"error": "not_found", "message": str(exc)}, status=404)
         except ValueError as exc:
             self._write_error(exc, status=400)
         except Exception as exc:

@@ -1135,10 +1135,13 @@ class VerlRayPolicyTrainer:
     def _step_fixed(self, grouped_samples, fixed_advantages):
         _validate_grpo_training_config(self.training_config)
         samples = _flatten_grouped_samples(grouped_samples)
-        validate_samples(samples, self.training_config.max_sequence_length, self.training_config.value.reward_profile)
-        advantages = (validate_token_advantages(samples, fixed_advantages, self.training_config.value.reward_profile)
-                if self.training_config.advantage_estimator in {"token_mc_value", "hierarchical_gae_value"} else
-                validate_advantages(samples, fixed_advantages, self.training_config.value.reward_profile))
+        limit = self.training_config.max_sequence_length
+        profile = self.training_config.value.reward_profile
+        if self.training_config.advantage_estimator in {"token_mc_value", "hierarchical_gae_value"}:
+            advantages = validate_token_advantages(samples, fixed_advantages, profile, max_sequence_length=limit)
+        else:
+            validate_samples(samples, limit, profile)
+            advantages = validate_advantages(samples, fixed_advantages, profile)
         contributing = [(s, a) for s, a in zip(samples, advantages) if any(s.completion_mask)]
         metrics = UpdateMetrics(sample_count=len(samples),
             mean_reward=sum(s.reward for s in samples) / max(1, len(samples)),
