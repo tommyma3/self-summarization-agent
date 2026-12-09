@@ -758,6 +758,11 @@ def test_extract_summary_output_splits_thinking_from_summary_body() -> None:
     assert extracted.summary == "Summary cites doc-1."
 
 
+def test_text_only_summary_rejects_ambiguous_thinking_boundary() -> None:
+    sampled = "Writing </think> and <summary></summary> tags.\n</think><summary>state</summary>"
+    assert extract_summary_output(sampled) is None
+
+
 def test_extract_summary_output_rejects_wrapped_summary_without_completed_thinking() -> None:
     extracted = extract_summary_output("<summary>Summary without explicit thinking.</summary>")
 

@@ -131,6 +131,7 @@ class QwenAgentTokenRenderer:
             raise ValueError("TITO requires the repository qwen3_5_initial.jinja template")
         self.im_start = self._special("<|im_start|>")
         self.im_end = self._special("<|im_end|>")
+        self.think_end_id = tokenizer.get_vocab().get("</think>")
         # Include the actual vocabulary/segmentation rules, not just a model path.
         backend = getattr(tokenizer, "backend_tokenizer", None)
         tokenizer_spec = backend.to_str() if backend is not None else json.dumps(

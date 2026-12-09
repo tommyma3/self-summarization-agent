@@ -808,6 +808,45 @@ def test_native_malformed_summary_keeps_raw_sample_and_terminates(summary):
     assert record["collection_tokens"]["generations"][-1]["completion_token_ids"] == model.results[-1].completion_token_ids
 
 
+@pytest.mark.parametrize(("sample", "status", "expected"), [
+    ("Write </think> then <summary></summary> tags.\n§\n<summary>evidence</summary>",
+     "completed", "evidence"),
+    ("§<summary>literal </think> in evidence</summary>", "completed", "literal </think> in evidence"),
+    ("§<summary> </summary><summary>later</summary>", "empty_summary", None),
+    ("Quoted </think> then <summary>still thinking</summary>", "malformed_tool_call", None),
+    ("§<summary>first</summary>§<summary>second</summary>", "malformed_tool_call", None),
+])
+def test_native_summary_uses_the_sampled_thinking_boundary(sample, status, expected):
+    class SummaryTokenizer(Tokenizer):
+        # § in the scripted sample stands for one atomic closing token.
+        # The literal string "</think>" uses ordinary tokens with the same decoding.
+        def get_vocab(self):
+            return {**super().get_vocab(), "</think>": ord("§") + 100}
+
+        def decode(self, ids, skip_special_tokens=False):
+            return super().decode(ids, skip_special_tokens).replace("§", "</think>")
+
+    model = TokenModel([native_call("search", "query", "q"), sample + "<|im_end|>",
+                        native_call("finish", "answer", "done")], native=True)
+    model.tokenizer = SummaryTokenizer()
+    result = runtime(model, context_threshold_tokens=1).run("q", "question")
+
+    assert result.status == status
+    archived = result.trajectory_records[0]
+    summary = next(t for t in result.turn_records if t["kind"] == "summary")
+    assert summary["completion"] == model.results[1].text
+    assert archived["collection_tokens"]["generations"][-1]["completion_token_ids"] == model.results[1].completion_token_ids
+    if expected is None:
+        assert len(result.trajectory_records) == 1
+        assert not result.summary_turns
+    else:
+        assert summary["thinking"] == "sampled-only-reason" + sample.split("§")[0].strip()
+        assert summary["summary"] == expected
+        successor = result.trajectory_records[1]["messages"]
+        assert successor[:2] == archived["messages"][:2]
+        assert successor[2] == {"role": "user", "content": format_compacted_summary(expected)}
+
+
 def test_collection_trace_shows_raw_native_calls_and_recorded_inputs(tmp_path, monkeypatch):
     from pathlib import Path
     from self_summarization_agent.dataset import QueryExample

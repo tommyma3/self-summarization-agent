@@ -55,6 +55,8 @@ def collection_profile_id(config: Any, checkpoint: Path, *, existing_id: str | N
     identity = dict(contract=TITO_CONTRACT, routing_policy="recover_calls_plain_summary_v1", template=load_chat_template(config.model.chat_template_path),
                     thinking=config.model.enable_thinking, backend=config.rollout.backend,
                     checkpoint=str(checkpoint), tokenizer_files={})
+    if config.model.enable_thinking:
+        identity["summary_thinking_boundary"] = "sampled_control_token_v1"
     if getattr(config.rollout, "browsecomp_native_tools", False):
         from self_summarization_agent.prompts import ACTION_TOOLS, build_native_tool_system_prompt
         identity["browsecomp_native_tools"] = [build_native_tool_system_prompt(), ACTION_TOOLS]
