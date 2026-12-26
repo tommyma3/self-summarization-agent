@@ -527,3 +527,50 @@ def test_resume_rescores_legacy_cache_and_keeps_trusted_interval(tmp_path):
     assert second.reference_logprob_source == "vllm_raw_rollout"
     assert repaired["trajectory_records"][0]["collection_tokens"] == evidence
     assert judged.read_bytes() == original
+
+
+def test_batched_cache_preserves_sparse_logits_and_input_order():
+    from types import SimpleNamespace
+
+    import pytest
+    import torch
+    from self_summarization_agent.cache_scorer import PolicyCacheScorer
+    from self_summarization_agent.trajectory import RLSample
+
+    class ToyPolicy(torch.nn.Module):
+        device = "cpu"
+
+        def forward(self, input_ids, attention_mask=None, logits_to_keep=None, use_cache=False):
+            batches.append((len(input_ids), len(logits_to_keep)))
+            if len(input_ids) > 1:
+                assert attention_mask.tolist() == [[1, 1, 1, 0], [1, 1, 1, 1]]
+            states = input_ids.cumsum(1)[:, logits_to_keep]
+            logits = -(states.unsqueeze(-1) - torch.arange(32)).float().abs()
+            return SimpleNamespace(logits=logits)
+
+    samples = [
+        RLSample(query_id="q", turn_id=str(i), prompt="", completion="", reward=1,
+                 trainable_kind="final_answer", state_prefix_length=1,
+                 collection_full_token_ids=list(range(1, len(mask) + 1)),
+                 collection_assistant_token_mask=mask)
+        for i, mask in enumerate([[False, True, False, False, True], [False, False, True, True],
+                                  [False, True, False, True, False, True, True, True, True, True]])
+    ]
+    scorer = PolicyCacheScorer.__new__(PolicyCacheScorer)
+    scorer.model = ToyPolicy()
+    scorer.model_config = SimpleNamespace(require_exact_token_ids=True, enable_thinking=True)
+    scorer.tokenizer = SimpleNamespace(pad_token_id=0)
+    scorer.max_sequence_length = 10
+    batches = []
+    import runpy
+    batched_scores = runpy.run_path(str(Path(__file__).parents[1] / "scripts/benchmark_cache.py"))["batched_scores"]
+    reference = [row["reference_logprobs"] for row in scorer.cache_samples(samples)]
+    batches.clear()
+    assert batched_scores(scorer, samples, 8, 8) == reference
+    assert batches == [(2, 4), (1, 7)]
+    batches.clear()
+    assert batched_scores(scorer, samples, 8, 7) == reference
+    assert all(size == 1 for size, _ in batches)
+    scorer.max_sequence_length = 8
+    with pytest.raises(ValueError, match="never truncated"):
+        batched_scores(scorer, samples, 8, 8)

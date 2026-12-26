@@ -168,6 +168,9 @@ class RolloutConfig:
     max_model_len: int | None = None
     enable_prefix_caching: bool = True
     completion_driven: bool = False
+    completion_window_ms: int = 25
+    overlap_retrieval: bool = False
+    balance_cache_misses: bool = False
     cache_gpu_ids: list[int] = field(default_factory=lambda: [0])
     max_concurrent_episodes: int = 32
     # Judge completed raw rows concurrently with policy collection. Both the
@@ -202,6 +205,13 @@ class RolloutConfig:
                 or not 0 <= self.sampling_seed < 2**32 or self.backend != "vllm_offline"):
             raise ValueError("rollout.sampling_seed requires vllm_offline and an integer in [0, 2**32)")
         _validate_generation_backend(self.backend, "rollout.backend")
+        for name in ("overlap_retrieval", "balance_cache_misses"):
+            if type(getattr(self, name)) is not bool:
+                raise ValueError(f"rollout.{name} must be boolean")
+        if self.overlap_retrieval and not self.completion_driven:
+            raise ValueError("rollout.overlap_retrieval requires completion_driven")
+        if type(self.completion_window_ms) is not int or self.completion_window_ms < 0:
+            raise ValueError("rollout.completion_window_ms must be a nonnegative integer")
         if self.completion_driven and self.backend not in OFFLINE_VLLM_BACKENDS:
             raise ValueError("rollout.completion_driven requires an offline vLLM backend")
         if (not self.cache_gpu_ids or any(type(i) is not int or i < 0 for i in self.cache_gpu_ids)
@@ -307,6 +317,11 @@ class VerlFSDPConfig:
     save_hf_model: bool = True
     sparse_policy_head: bool = False
     zero_advantage_forward_only: bool = False
+    reuse_interval_boundaries: bool = False
+
+    def __post_init__(self):
+        if type(self.reuse_interval_boundaries) is not bool:
+            raise ValueError("training.verl.fsdp.reuse_interval_boundaries must be boolean")
 
 
 @dataclass(slots=True)
@@ -445,9 +460,12 @@ class HierarchicalValueConfig(CompactionValueConfig):
     baseline_timing: str = "pre_fit"
     gae_lambda: float = 0.90  # Research-turn trace.
     summary_gae_lambda: float = 1.0
+    batch_decision_transfers: bool = False
 
     def __post_init__(self):
         CompactionValueConfig.__post_init__(self)
+        if type(self.batch_decision_transfers) is not bool:
+            raise ValueError("training.value.batch_decision_transfers must be boolean")
         if not self.separate or self.baseline_timing != "pre_fit":
             raise ValueError("Hierarchical GAE requires a separate pre_fit critic")
         if type(self.summary_gae_lambda) not in (int, float) or not 0 <= self.summary_gae_lambda <= 1:

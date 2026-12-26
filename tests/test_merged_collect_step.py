@@ -1062,3 +1062,12 @@ def test_parallel_cache_reassembles_reordered_worker_results_and_resumes(tmp_pat
     assert set(seen) == {0, 1}
     assert sorted(seen[0] + seen[1], key=int) == [str(i) for i in range(8, 12)]
     assert list(map(json.loads, cached.read_text().splitlines())) == rows
+
+
+def test_cache_wave_load_excludes_reused_intervals():
+    def record(key, length):
+        return dict(turn_id=key, collection_tokens={"full_token_ids": [1] * length})
+    row = dict(turn_rewards={"one": 1, "two": 1}, trajectory_records=[
+        {**record("one", 75), "training_cache": {"version": 7}}, record("two", 12), record("other", 8)])
+    assert merged_collect_step._cache_work_tokens(row, True) == 12
+    assert merged_collect_step._cache_work_tokens(row, False) == 95

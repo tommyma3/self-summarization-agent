@@ -407,6 +407,9 @@ class VLLMGenerator(TokenInputGenerator):
     gpu_memory_utilization: float | None = None
     engine_seed: int | None = None
     completion_driven: bool = False
+    completion_window_ms: int = 25
+    overlap_retrieval: bool = False
+    collect_engine_metrics: bool = False
     _pending_requests: dict[str, tuple[TokenRequest, str]] = field(default_factory=dict, init=False)
     supports_native_tools: bool = False
     tokenizer: Any = field(init=False)
@@ -440,6 +443,8 @@ class VLLMGenerator(TokenInputGenerator):
             "gpu_memory_utilization": self.gpu_memory_utilization,
             "seed": self.engine_seed,
         }
+        if self.collect_engine_metrics:
+            llm_kwargs["disable_log_stats"] = False
         sig = inspect.signature(LLM)
         supported_kwargs = set(sig.parameters)
         has_var_keyword = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
@@ -624,7 +629,7 @@ class VLLMGenerator(TokenInputGenerator):
         self.llm.llm_engine.add_request(request_id, tokens_input(list(request.prompt_token_ids)), params)
         self._pending_requests[request_id] = (request, mode)
 
-    def completed_token_requests(self) -> list[tuple[str, GenerationResult]]:
+    def completed_token_requests(self, *, poll: bool = False) -> list[tuple[str, GenerationResult]]:
         # The engine core continues decoding while the collector runs tools.
         # Briefly coalesce nearby finishes so searches still share a retrieval batch.
         engine = self.llm.llm_engine
@@ -637,9 +642,12 @@ class VLLMGenerator(TokenInputGenerator):
                 if output.finished:
                     request, mode = self._pending_requests.pop(output.request_id)
                     completed.append((output.request_id, self._token_result(request, output, mode)))
+            # Yield after one engine step while a tool result may become ready.
+            if poll:
+                break
             if completed:
                 if deadline is None:
-                    deadline = time.monotonic() + 0.025
+                    deadline = time.monotonic() + self.completion_window_ms / 1000
                 if time.monotonic() >= deadline:
                     break
         return completed
@@ -682,6 +690,7 @@ def build_generator(
     sampling_extra: dict[str, Any] | None = None,
     engine_seed: int | None = None,
     browsecomp_native_tools: bool = False,
+    collect_engine_metrics: bool = False,
 ) -> TextGenerator:
     sampling_extra = dict(sampling_extra or {})
     max_new_tokens = judge_config.max_new_tokens if judge_config else model_config.max_new_tokens
@@ -715,6 +724,7 @@ def build_generator(
         return VLLMGenerator(
             model_path=model_path,
             engine_seed=engine_seed,
+            collect_engine_metrics=collect_engine_metrics,
             supports_native_tools=browsecomp_native_tools,
             max_new_tokens=max_new_tokens,
             temperature=temperature,

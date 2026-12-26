@@ -89,10 +89,11 @@ def test_policy_and_critic_ownership(case):
         assert actor.values == () and len(row["value"]) == 1
 
 
-def test_sparse_causal_heads_fit_freeze_resume_and_actor_batch(tiny, tmp_path):
+@pytest.mark.parametrize("batch_transfers", [False, True])
+def test_sparse_causal_heads_fit_freeze_resume_and_actor_batch(tiny, tmp_path, batch_transfers):
     src, _, _ = tiny
     cfg = HierarchicalValueConfig(enabled=True, architecture="separate", model_path=str(src),
-                                  gae_lambda=0.6, num_bins=5, fitting_epochs=1,
+                                  gae_lambda=0.6, num_bins=5, fitting_epochs=1, batch_decision_transfers=batch_transfers,
                                   prefix_microbatch_size=2, zero_initialize_head=False)
     critic = SeparateValueTrainer(src, src, cfg, dtype="float32", device="cpu",
                                  activation_checkpointing=False, advantage_estimator=METHOD)

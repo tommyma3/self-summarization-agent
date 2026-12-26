@@ -19,6 +19,9 @@ class PreparedTokens:
     positions: list
     position_tensors: list
     summary_masks: list | None = None
+    collate_seconds: float = 0.0
+    batches: int = 0
+    replica_batches: int = 0
 
 
 class TokenValueTrainerMixin:
@@ -59,22 +62,28 @@ class TokenValueTrainerMixin:
         pad = self.tokenizer.pad_token_id
         if pad is None:
             pad = self.tokenizer.eos_token_id
-        ids = self._to_device(
-            torch.nn.utils.rnn.pad_sequence(
-                [prepared.prefixes[i] for i in indices],
-                batch_first=True,
-                padding_value=pad,
-            )
-        )
-        lengths = self._to_device(torch.tensor([prepared.lengths[i] for i in indices]))
-        sampled_positions = self._to_device(torch.nn.utils.rnn.pad_sequence(
-            [prepared.position_tensors[i] for i in indices], batch_first=True,
-        ))
-        if prepared.summary_masks is None:
-            logits = self._value_forward(ids, lengths, sampled_positions)
+        started = time.monotonic()
+        ids = torch.nn.utils.rnn.pad_sequence(
+            [prepared.prefixes[i] for i in indices], batch_first=True, padding_value=pad)
+        lengths = torch.tensor([prepared.lengths[i] for i in indices])
+        positions = torch.nn.utils.rnn.pad_sequence(
+            [prepared.position_tensors[i] for i in indices], batch_first=True)
+        fields = [ids, lengths, positions]
+        if prepared.summary_masks is not None:
+            fields.append(torch.nn.utils.rnn.pad_sequence(
+                [prepared.summary_masks[i] for i in indices], batch_first=True))
+        if prepared.summary_masks is not None and self.config.batch_decision_transfers:
+            # Transfer one pinned buffer and restore the original shapes and
+            # dtypes before DataParallel splits rows across replicas.
+            packed = self._to_device(torch.cat([t.reshape(-1) for t in fields]))
+            parts = packed.split([t.numel() for t in fields])
+            inputs = [part.view(t.shape).to(t.dtype) for part, t in zip(parts, fields, strict=True)]
         else:
-            masks = torch.nn.utils.rnn.pad_sequence([prepared.summary_masks[i] for i in indices], batch_first=True)
-            logits = self._value_forward(ids, lengths, sampled_positions, self._to_device(masks))
+            inputs = [self._to_device(t) for t in fields]
+        prepared.collate_seconds += time.monotonic() - started
+        prepared.batches += 1
+        prepared.replica_batches += len(ids.chunk(len(self._value_devices)))
+        logits = self._value_forward(*inputs)
         return [logits[row, :len(prepared.positions[i])] for row, i in enumerate(indices)]
 
     def evaluate_tokens(self, samples, *, require_reference_logprobs=True):
@@ -154,7 +163,8 @@ class TokenValueTrainerMixin:
         padded = 0
         mass = 0.0
         if self.device.type == "cuda":
-            torch.cuda.reset_peak_memory_stats(self.device)
+            for device in self._value_devices:
+                torch.cuda.reset_peak_memory_stats(device)
         metrics = self.kernel_diagnostics()
         metrics["value/detailed_diagnostics"] = self.detailed_diagnostics
         if self.config.eval_before_fit:
@@ -169,6 +179,8 @@ class TokenValueTrainerMixin:
                 )
             )
         norm = 0.0
+        prepared.collate_seconds = 0.0
+        prepared.batches = prepared.replica_batches = 0
         update_started = time.monotonic()
         for epoch in range(self.config.fitting_epochs):
             random.Random(self.config.seed + self.update_count + epoch).shuffle(keys)
@@ -237,6 +249,16 @@ class TokenValueTrainerMixin:
                 )
         self.synchronize()
         update_seconds = time.monotonic() - update_started
+        metrics["value/train_collate_submit_seconds"] = prepared.collate_seconds
+        metrics["value/train_microbatches"] = prepared.batches
+        metrics["value/train_mean_active_replicas"] = prepared.replica_batches / max(1, prepared.batches)
+        metrics["value/train_padding_fraction"] = (1 - sum(
+            prepared.lengths[i] for indices in rollouts.values() for i in indices
+        ) * self.config.fitting_epochs / padded) if padded else 0.0
+        if self.device.type == "cuda":
+            for rank, device in enumerate(self._value_devices):
+                metrics[f"value/gpu_{rank}/peak_allocated_bytes"] = torch.cuda.max_memory_allocated(device)
+                metrics[f"value/gpu_{rank}/peak_reserved_bytes"] = torch.cuda.max_memory_reserved(device)
         evaluation_started = time.monotonic()
         values, losses = self._evaluate_tokens(samples, prepared)
         evaluation_seconds = time.monotonic() - evaluation_started

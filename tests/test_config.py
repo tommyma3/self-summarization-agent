@@ -534,3 +534,30 @@ def test_load_compact_24k_training_preset() -> None:
 def test_retired_backends_rejected_at_config_load(key, backend):
     with pytest.raises(ValueError, match=key):
         load_train_config("configs/train/default.yaml", {key: backend})
+
+
+def test_performance_options_are_opt_in_and_sampling_is_unchanged():
+    preset = "configs/train/native_hierarchical_gae_stop_at_limit_critic_epochs_4.yaml"
+    base = load_train_config(preset)
+    assert base.rollout.completion_window_ms == 25
+    assert not base.rollout.overlap_retrieval
+    assert not base.rollout.balance_cache_misses and not base.training.value.batch_decision_transfers
+    assert not base.training.verl.fsdp.reuse_interval_boundaries
+    options = {
+        "rollout.overlap_retrieval": True,
+        "rollout.completion_window_ms": 0,
+        "rollout.balance_cache_misses": True,
+        "training.verl.fsdp.reuse_interval_boundaries": True,
+        "training.value.batch_decision_transfers": True,
+    }
+    tuned = load_train_config(preset, options)
+    for split in ("eval", "train"):
+        assert resolved_rollout_sampling_profile(base, split=split) == resolved_rollout_sampling_profile(
+            tuned, split=split)
+    for key, invalid in (("rollout.completion_window_ms", -1), ("rollout.overlap_retrieval", "false"),
+                         ("training.verl.fsdp.reuse_interval_boundaries", 1),
+                         ("training.value.batch_decision_transfers", 1)):
+        with pytest.raises(ValueError, match=key):
+            load_train_config(preset, {key: invalid})
+    with pytest.raises(ValueError, match="completion_driven"):
+        load_train_config(preset, {"rollout.overlap_retrieval": True, "rollout.completion_driven": False})

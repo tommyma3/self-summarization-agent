@@ -1457,3 +1457,135 @@ def test_malformed_policy_and_critic_masks_follow_collected_generations(outputs,
             assert sample.reference_logprob == (-.25 if any(expected) else 0)
             assert sample.reward == 0
     assert row == before
+
+
+@pytest.mark.parametrize("threshold,summary", [
+    (15000, SUMMARY), (1, SUMMARY), (1, "</think><summary>broken<|im_end|>"),
+    (1, "</think><summary></summary><|im_end|>"),
+    (1, "</think><summary>" + "x" * 120 + "</summary><|im_end|>"),
+])
+def test_overlapping_retrieval_exact_replay(threshold, summary):
+    from threading import Event
+
+    started, release = Event(), Event()
+
+    class SlowBackend(FakeBackend):
+        def search_many(self, queries):
+            started.set()
+            assert release.wait(5), "scheduler blocked on the search"
+            return [self.search(q) for q in queries]
+
+    class Model(TokenModel):
+        completion_driven = True
+        overlap_retrieval = True
+
+        def __init__(self):
+            super().__init__([], native=True)
+            self.pending = {}
+            self.rounds = 0
+
+        def submit_token_request(self, key, request):
+            self.pending[key] = request
+
+        def completed_token_requests(self, *, poll=False):
+            key = next(iter(self.pending))
+            request = self.pending.pop(key)
+            if key == "0" or (self.rounds == 1 and request.generation_kind == "action"
+                              and "search-query" in self.tokenizer.decode(request.prompt_token_ids)):
+                self.rounds += 1
+                output = native_call("search", "query", "q")
+            elif request.generation_kind == "summary":
+                output = summary
+            else:
+                output = native_call("finish", "answer", "done")
+            if key == "1":
+                assert poll and started.wait(5)
+            self.outputs = iter([output])
+            return [(key, self.generate_token_batch([request])[0])]
+
+        def abort_token_requests(self):
+            self.pending.clear()
+
+    model = Model()
+    agent = runtime(model, context_threshold_tokens=threshold, max_compactions=2)
+    agent.backend = SlowBackend(search_index={"q": ["d"]}, documents={"d": "fact"})
+    stream = agent.run_many_stream([("a", "search-query"), ("b", "other")], max_active_episodes=2)
+    try:
+        (index, fast), = next(stream)
+        assert index == 1 and fast.final_answer == "done"
+    finally:
+        release.set()
+    (index, actual), = next(stream)
+    assert index == 0 and list(stream) == []
+    outputs = [native_call("search", "query", "q")]
+    if threshold == 1:
+        outputs.append(summary)
+    if threshold != 1 or summary == SUMMARY:
+        outputs.append(native_call("search", "query", "q"))
+        if threshold == 1:
+            outputs.append(summary)
+        outputs.append(native_call("finish", "answer", "done"))
+    expected = runtime(TokenModel(outputs, native=True), context_threshold_tokens=threshold,
+                       max_compactions=2).run_many([("a", "search-query")])[0]
+    assert actual == expected
+    assert agent.collection_metrics["search_queries"] == model.rounds
+
+
+def test_retrieval_rejects_stale_or_duplicate_results_before_append():
+    from self_summarization_agent.runtime import _PendingToolRound, _ToolInvocation
+
+    agent = runtime(TokenModel([], native=True))
+    active = agent._new_active_episode("a", "query")
+    action = _PendingToolRound(active, "", "", "", 0, 0, None,
+                               [_ToolInvocation("search", {"query": "q"}, id="call")])
+    import time
+    batch = agent._fetch_tools([agent._retrieval_request(action)], time.monotonic())
+    before = active.token_ledger.ids
+    with pytest.raises(RuntimeError, match="mismatched retrieval"):
+        agent._commit_retrieval([action], (batch[0] * 2, *batch[1:]))
+    assert active.token_ledger.ids == before
+    active.token_ledger.append_external([3], kind="control")
+    with pytest.raises(RuntimeError, match="Stale"):
+        agent._commit_retrieval([action], batch)
+    assert active.token_ledger.ids == before + (3,)
+
+
+def test_overlap_close_aborts_generation_and_discards_inflight_search():
+    from threading import Event
+
+    started, aborted, ended = Event(), Event(), Event()
+
+    class Backend(FakeBackend):
+        def search_many(self, queries):
+            started.set()
+            if aborted.wait(5):
+                ended.set()
+            return [[] for _ in queries]
+
+    class Model(TokenModel):
+        completion_driven = overlap_retrieval = True
+
+        def submit_token_request(self, key, request):
+            pending[key] = request
+
+        def completed_token_requests(self, *, poll=False):
+            if poll:
+                assert started.wait(5)
+            key = next(iter(pending))
+            return [(key, self.generate_token_batch([pending.pop(key)])[0])]
+
+        def abort_token_requests(self):
+            aborted.set()
+
+    pending = {}
+    model = Model([native_call("search", "query", "q"), native_call("finish", "answer", "done")], native=True)
+    agent = runtime(model)
+    agent.backend = Backend(search_index={}, documents={})
+    inputs = [(str(i), "query") for i in range(4)]
+    stream = agent.run_many_stream(inputs, max_active_episodes=3)
+    (index, result), = next(stream)
+    assert index == 1 and result.final_answer == "done"
+    stream.close()
+    assert aborted.is_set() and ended.is_set()
+    assert list(pending) == ["2"]  # No fourth admission while the search occupied its slot.
+    assert "search_queries" not in agent.collection_metrics

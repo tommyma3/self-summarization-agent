@@ -611,6 +611,8 @@ ambiguous packed position metadata.
 
 ### Policy training with verl FSDP
 
+See the [inference and training performance guide](docs/plans/2026-12-26-inference-training-performance.md#running-the-implemented-probes) for rollout scheduling, cache batching, actor replay and hierarchical critic benchmarks. The experiments are opt-in.
+
 The iteration launcher uses `training.backend: verl_ray` and `training.verl.worker_backend: verl_fsdp`. The driver packs cached intervals into verl batches, dispatches them to the FSDP worker group, and exports the updated policy as a vLLM-loadable checkpoint. When updating an older training YAML, remove any `model.backend: transformers` line so the model inherits the vLLM default.
 
 Example override:

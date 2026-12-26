@@ -186,3 +186,44 @@ def test_feed_forward_layouts_agree_with_fp64_and_finite_difference():
         precise_input[index] = original
     torch.testing.assert_close((plus - minus) / (2 * step), precise_input.grad[index])
 
+
+
+def test_layout_is_reused_only_within_one_checkpointed_text_forward(monkeypatch):
+    from self_summarization_agent import qwen_interval_attention as attention
+    from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5TextModel
+
+    for cls in (Qwen3_5DecoderLayer, Qwen3_5GatedDeltaNet, Qwen3_5TextModel):
+        monkeypatch.setattr(cls, "forward", cls.forward)
+    attention._patch_pair(Qwen3_5DecoderLayer, Qwen3_5GatedDeltaNet)
+    config = tiny_config()
+    config.num_hidden_layers = 2
+    config.layer_types = ["linear_attention"] * 2
+    config.use_cache = False
+    torch.manual_seed(42)
+    model = Qwen3_5TextModel(config).cuda().train()
+    model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    x, pos, weights = packed_inputs()
+    reference = x.clone().requires_grad_()
+    y = model(inputs_embeds=reference, position_ids=pos).last_hidden_state
+    (y * weights).sum().backward()
+    gradients = [p.grad.clone() for p in model.parameters() if p.grad is not None]
+    model.zero_grad(set_to_none=True)
+
+    attention._patch_text_forward(Qwen3_5TextModel)
+    calls = []
+    original = attention._boundaries
+
+    def count(*args):
+        calls.append(1)
+        return original(*args)
+
+    monkeypatch.setattr(attention, "_boundaries", count)
+    x.requires_grad_()
+    actual = model(inputs_embeds=x, position_ids=pos).last_hidden_state
+    model(inputs_embeds=x, position_ids=torch.arange(64, device=x.device)[None])
+    (actual * weights).sum().backward()
+    assert len(calls) == 2
+    torch.testing.assert_close(actual, y)
+    torch.testing.assert_close(reference.grad, x.grad)
+    for observed, expected in zip((p.grad for p in model.parameters() if p.grad is not None), gradients, strict=True):
+        torch.testing.assert_close(observed, expected)

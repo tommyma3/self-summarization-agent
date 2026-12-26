@@ -494,7 +494,7 @@ def _build_overlap_judge_client(
     )
 
 
-def _build_rollout_generator(config, checkpoint: Path, *, split: str) -> Any:
+def _build_rollout_generator(config, checkpoint: Path, *, split: str, collect_engine_metrics=False) -> Any:
     if config.rollout.gpu_ids:
         os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(str(gpu_id) for gpu_id in config.rollout.gpu_ids)
     sampling_profile = resolved_rollout_sampling_profile(config, split=split)
@@ -526,6 +526,8 @@ def _build_rollout_generator(config, checkpoint: Path, *, split: str) -> Any:
     # would make identical prompts within a rollout group sample identically.
     seed = getattr(config.rollout, "sampling_seed", None)
     engine_options = {"engine_seed": seed} if seed is not None else {}
+    if collect_engine_metrics:
+        engine_options["collect_engine_metrics"] = True
     if config.rollout.browsecomp_native_tools:
         engine_options["browsecomp_native_tools"] = True
     generator = build_generator(
@@ -535,6 +537,8 @@ def _build_rollout_generator(config, checkpoint: Path, *, split: str) -> Any:
     )
     if config.rollout.completion_driven:
         generator.completion_driven = True
+        generator.completion_window_ms = config.rollout.completion_window_ms
+        generator.overlap_retrieval = config.rollout.overlap_retrieval
     return generator
 
 

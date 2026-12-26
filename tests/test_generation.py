@@ -315,3 +315,16 @@ def test_missing_sampled_token_score_cannot_use_an_alternative():
 
     completion = SimpleNamespace(token_ids=[11], logprobs=[{12: -0.25}])
     assert _extract_completion_token_logprobs(completion) is None
+
+
+def test_poll_yields_between_engine_steps_and_zero_window_returns_first_completion(monkeypatch):
+    steps = iter([[], [SimpleNamespace(finished=True, request_id="a")]])
+    generator = VLLMGenerator.__new__(VLLMGenerator)
+    generator.llm = SimpleNamespace(llm_engine=SimpleNamespace(
+        has_unfinished_requests=lambda: True, step=lambda: next(steps)))
+    generator._pending_requests = {"a": ("first", "mode"), "b": ("second", "mode")}
+    generator.completion_window_ms = 0
+    monkeypatch.setattr(VLLMGenerator, "_token_result", lambda self, request, output, mode: request)
+    assert generator.completed_token_requests(poll=True) == []
+    assert generator.completed_token_requests() == [("a", "first")]
+    assert list(generator._pending_requests) == ["b"]

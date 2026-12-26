@@ -2,6 +2,7 @@ import json
 import logging
 import re
 import time
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Protocol
 
@@ -373,6 +374,22 @@ class _PendingToolRound:
     completion_tokens: int
     assistant_message: Message | None
     calls: list[_ToolInvocation]
+
+
+@dataclass(frozen=True, slots=True)
+class _RetrievalRequest:
+    # Keep mutable episode state and its ledger on the scheduling thread.
+    episode: int
+    ledger_version: int | None
+    call_ids: tuple[str | None, ...]
+    calls: tuple[tuple[str, str], ...]
+
+
+@dataclass(slots=True)
+class _RetrievalReply:
+    request: _RetrievalRequest
+    results: list[str]
+    docids: list[str]
 
 
 @dataclass(slots=True)
@@ -1271,32 +1288,69 @@ class EpisodeRuntime:
                 counts[call.name] = counts.get(call.name, 0) + 1
                 self._apply_tool_results(action, [output])
             return
-        tool_started = time.monotonic()
+        requests = [self._retrieval_request(action) for action in actions]
+        self._commit_retrieval(actions, self._fetch_tools(requests, time.monotonic()))
 
-        allowed_calls = [action.calls[:self._remaining_tool_calls(action.active)] for action in actions]
-        queries = [call.arguments["query"] for calls in allowed_calls for call in calls if call.name == "search"]
-        search_batches = iter(self._search_many(queries) if queries else [])
-
-        for action, calls in zip(actions, allowed_calls, strict=True):
-            results = []
-            for call in calls:
-                action.active.tool_call_counts[call.name] += 1
-                if call.name == "search":
-                    hits = next(search_batches)
-                    self._record_search_result_docids(action.active.retrieved_docids, hits)
-                    results.append(json.dumps(hits, ensure_ascii=False))
-                else:
-                    results.append(self._retrieve_document(
-                        action.active, call.arguments[DOCUMENT_ID_ARGUMENT], tool_started
-                    ))
-            # Every sampled call needs a linked response, including calls skipped by the budget.
-            results.extend(["Error: Tool call budget exhausted."] * (len(action.calls) - len(calls)))
-            self._apply_tool_results(action, results)
-        self.collection_metrics["tool_seconds"] = (
-            self.collection_metrics.get("tool_seconds", 0.0) + time.monotonic() - tool_started
+    def _retrieval_request(self, action: _PendingToolRound) -> _RetrievalRequest:
+        ledger = action.active.token_ledger
+        allowed = action.calls[:self._remaining_tool_calls(action.active)]
+        return _RetrievalRequest(
+            id(action.active), ledger.version if ledger is not None else None,
+            tuple(call.id for call in action.calls),
+            tuple((call.name, call.arguments["query" if call.name == "search" else DOCUMENT_ID_ARGUMENT])
+                  for call in allowed),
         )
 
-    def _retrieve_document(self, active: _ActiveEpisode, doc_id: str, tool_started: float) -> str:
+    def _fetch_tools(self, requests: list[_RetrievalRequest], submitted: float):
+        # This is the only part that can run off-thread. A single worker keeps
+        # the retrieval client serialized and preserves batched search order.
+        started = time.monotonic()
+        queries = [arg for request in requests for name, arg in request.calls if name == "search"]
+        search_batches = iter(self._search_many(queries) if queries else [])
+        searched = time.monotonic()
+        replies = []
+        documents = 0
+        document_seconds = 0.0
+        for request in requests:
+            results, docids = [], []
+            for name, arg in request.calls:
+                if name == "search":
+                    hits = next(search_batches)
+                    self._record_search_result_docids(docids, hits)
+                    results.append(json.dumps(hits, ensure_ascii=False))
+                else:
+                    documents += 1
+                    tick = time.monotonic()
+                    results.append(self._retrieve_document(docids, arg, submitted))
+                    document_seconds += time.monotonic() - tick
+            results.extend(["Error: Tool call budget exhausted."] * (len(request.call_ids) - len(results)))
+            replies.append(_RetrievalReply(request, results, docids))
+        finished = time.monotonic()
+        return replies, dict(tool_queue_seconds=started - submitted, search_batches=int(bool(queries)),
+                             search_queries=len(queries), search_seconds=searched - started,
+                             document_calls=documents, document_seconds=document_seconds,
+                             tool_io_seconds=finished - started), finished
+
+    def _commit_retrieval(self, actions, batch):
+        replies, metrics, finished = batch
+        started = time.monotonic()
+        if len(actions) != len(replies) or any(
+            self._retrieval_request(action) != reply.request
+            or len(reply.results) != len(action.calls)
+            for action, reply in zip(actions, replies)
+        ):
+            raise RuntimeError("Stale or mismatched retrieval reply")
+        for action, reply in zip(actions, replies, strict=True):
+            for name, _ in reply.request.calls:
+                action.active.tool_call_counts[name] += 1
+            self._record_retrieved_docids(action.active.retrieved_docids, reply.docids)
+            self._apply_tool_results(action, reply.results)
+        metrics["tool_ready_delay_seconds"] = started - finished
+        metrics["tool_seconds"] = metrics["tool_io_seconds"] + (time.monotonic() - started)
+        for key, value in metrics.items():
+            self.collection_metrics[key] = self.collection_metrics.get(key, 0) + value
+
+    def _retrieve_document(self, docids: list[str], doc_id: str, tool_started: float) -> str:
         if (
             self.tool_execution_timeout_seconds is not None
             and time.monotonic() - tool_started >= self.tool_execution_timeout_seconds
@@ -1304,7 +1358,7 @@ class EpisodeRuntime:
             LOGGER.warning("Tool execution timeout (%.0fs) reached; skipping get_document for %s",
                            self.tool_execution_timeout_seconds, doc_id)
             return "Error: Tool execution timed out during document retrieval."
-        self._record_retrieved_docids(active.retrieved_docids, [doc_id])
+        self._record_retrieved_docids(docids, [doc_id])
         try:
             return self.backend.get_document(doc_id)
         except Exception:
@@ -1645,22 +1699,44 @@ class EpisodeRuntime:
         ready = []
         serial = 0
         latencies = []
+        admitted = {}
+        durations = []
         completed_batches = 0
         peak_inflight = 0
+        overlap = getattr(self.model, "overlap_retrieval", False) and self.scaffold is None
+        pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="retrieval") if overlap else None
+        pending = {}
+        waiting = 0
         try:
             while True:
-                while len(ready) + len(inflight) < max_active:
+                while len(ready) + len(inflight) + waiting < max_active:
                     item = next(inputs, None)
                     if item is None:
                         break
                     index, (query_id, query) = item
+                    admitted[index] = time.monotonic()
                     ready.append((index, self._new_active_episode(query_id, query)))
 
+                if pending and not inflight and not ready:
+                    start = time.monotonic()
+                    wait(pending, return_when=FIRST_COMPLETED)
+                    self.collection_metrics["tool_only_wait_seconds"] = (
+                        self.collection_metrics.get("tool_only_wait_seconds", 0) + time.monotonic() - start
+                    )
+                for future in list(pending):
+                    if future.done():
+                        rounds = pending.pop(future)
+                        waiting -= len(rounds)
+                        self._commit_retrieval([action for _, action in rounds], future.result())
+                        for index, action in rounds:
+                            action.active.pending_summary = self._tool_round_boundary(action.active)
+                            ready.append((index, action.active))
                 finished = []
                 for index, active in ready:
                     prompt = self._next_prompt(active) if active.result is None else None
                     if prompt is None:
                         assert active.result is not None
+                        durations.append(time.monotonic() - admitted.pop(index))
                         finished.append((index, active.result))
                         continue
                     count = self._prompt_token_count(active, prompt)
@@ -1679,10 +1755,13 @@ class EpisodeRuntime:
 
                 actions = []
                 started = time.monotonic()
-                completions = self.model.completed_token_requests()
+                completions = (self.model.completed_token_requests(poll=True) if pending
+                               else self.model.completed_token_requests())
                 self.collection_metrics["generation_wait_seconds"] = (
                     self.collection_metrics.get("generation_wait_seconds", 0.0) + time.monotonic() - started
                 )
+                if not completions and pending:
+                    continue
                 if not completions:
                     raise RuntimeError("No completions for outstanding rollout requests")
                 completed_batches += 1
@@ -1692,14 +1771,28 @@ class EpisodeRuntime:
                     latencies.append(received - submitted)
                     action = self._route_generation(active, prompt, count, self._generated_output(result))
                     if action is not None:
-                        actions.append(action)
-                    ready.append((index, active))
-                if actions:
-                    self._execute_pending_tool_actions(actions)
-                    for action in actions:
+                        actions.append((index, action))
+                    if action is None or pool is None:
+                        ready.append((index, active))
+                if actions and pool is not None:
+                    requests = [self._retrieval_request(action) for _, action in actions]
+                    pending[pool.submit(self._fetch_tools, requests, time.monotonic())] = actions
+                    waiting += len(actions)
+                elif actions:
+                    self._execute_pending_tool_actions([action for _, action in actions])
+                    for _, action in actions:
                         action.active.pending_summary = self._tool_round_boundary(action.active)
         finally:
-            self.model.abort_token_requests()
+            try:
+                self.model.abort_token_requests()
+            finally:
+                if pool is not None:
+                    pool.shutdown(wait=True, cancel_futures=True)
+            if durations:
+                durations.sort()
+                for pct in (50, 95):
+                    self.collection_metrics[f"episode_latency_p{pct}_seconds"] = durations[
+                        (len(durations) * pct - 1) // 100]
             if latencies:
                 latencies.sort()
                 self.collection_metrics.update({
@@ -1708,6 +1801,7 @@ class EpisodeRuntime:
                     "peak_inflight_requests": peak_inflight,
                     "request_latency_p50_seconds": latencies[(len(latencies) - 1) // 2],
                     "request_latency_p90_seconds": latencies[(len(latencies) - 1) * 9 // 10],
+                    "request_latency_p95_seconds": latencies[(len(latencies) * 95 - 1) // 100],
                     "request_latency_max_seconds": latencies[-1],
                 })
 

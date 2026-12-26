@@ -468,6 +468,7 @@ def build_verl_fsdp_worker_config(model_config: ModelConfig, training_config: Tr
         save_contents = list(dict.fromkeys([*save_contents, "model", "optimizer", "extra"]))
     return {
         # A separate critic supplies fixed advantages to a policy-only actor.
+        "reuse_interval_boundaries": fsdp_config.reuse_interval_boundaries,
         "sparse_policy_head": fsdp_config.sparse_policy_head and not training_config.value.shared,
         "zero_advantage_forward_only": fsdp_config.zero_advantage_forward_only and not training_config.value.shared,
         "compaction_value": {
@@ -806,6 +807,15 @@ class _PpoMinibatchLoopResult:
     old_logprob_scope: str
     stopped: bool
     epochs_started: int
+    build_seconds: float
+    worker_seconds: float
+
+    def timing_metrics(self):
+        return {
+            "actor/batch_build_seconds": self.build_seconds,
+            "actor/worker_rpc_seconds": self.worker_seconds,
+            "actor/policy_tokens_per_second": self.train_tokens / max(self.update_seconds, 1e-9),
+        }
 
 
 @dataclass(slots=True)
@@ -1015,11 +1025,14 @@ class VerlRayPolicyTrainer:
         old_logprob_scope = ""
         optimizer_step_count = 0
         stopped = False
+        build_seconds = worker_seconds = 0.0
         started = time.monotonic()
         for epoch in range(self.training_config.update_epochs):
             for start in range(0, len(contributing), size):
                 chunk = contributing[start:start + size]
+                tick = time.monotonic()
                 batch = build_batch(chunk)
+                build_seconds += time.monotonic() - tick
                 batch.meta_info.update(
                     mini_batch_size=batch.meta_info["padded_sample_count"],
                     global_batch_size=len(chunk),
@@ -1029,7 +1042,9 @@ class VerlRayPolicyTrainer:
                     contributing_sample_count=len(chunk),
                 )
                 self._last_batch_meta = dict(batch.meta_info)
+                tick = time.monotonic()
                 result = self._worker_group.update_actor(batch)
+                worker_seconds += time.monotonic() - tick
                 required_metrics = ("actor/pg_loss", "actor/ppo_kl", "actor/pg_clipfrac")
                 if any(key not in result or not math.isfinite(_mean_metric(result, key)) for key in required_metrics):
                     raise RuntimeError("PPO worker returned missing or nonfinite metrics")
@@ -1064,6 +1079,7 @@ class VerlRayPolicyTrainer:
             old_logprob_scope=old_logprob_scope,
             stopped=stopped,
             epochs_started=epoch + 1,
+            build_seconds=build_seconds, worker_seconds=worker_seconds,
         )
 
     def _step_grpo_fsdp(self, grouped_samples: dict[str, list[RLSample]], policy_batch=None) -> UpdateMetrics:
@@ -1101,6 +1117,7 @@ class VerlRayPolicyTrainer:
         metrics.mean_policy_kl = result.mean_policy_kl
         metrics.clip_fraction = result.clip_fraction
         metrics.optimizer_step_count = result.optimizer_step_count
+        metrics.extra_metrics.update(result.timing_metrics())
         metrics.extra_metrics.update(
             {
                 "backend": "verl_ray",
@@ -1162,6 +1179,7 @@ class VerlRayPolicyTrainer:
         metrics.mean_policy_kl = result.mean_policy_kl
         metrics.clip_fraction = result.clip_fraction
         metrics.optimizer_step_count = result.optimizer_step_count
+        metrics.extra_metrics.update(result.timing_metrics())
         metrics.extra_metrics.update({"actor/early_stop": result.stopped, "actor/epochs_started": result.epochs_started})
         return metrics
 

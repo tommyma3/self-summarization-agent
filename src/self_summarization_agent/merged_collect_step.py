@@ -1523,8 +1523,7 @@ def _run_cache_inline(
             for wave in iter_batches(fallback_rows, 4 * len(clients)):
                 shards = [[] for _ in clients]
                 loads = [0] * len(clients)
-                costs = [sum(len((rec.get("collection_tokens") or {}).get("full_token_ids", []))
-                             for rec in row["trajectory_records"]) for row in wave]
+                costs = [_cache_work_tokens(row, getattr(config.rollout, "balance_cache_misses", False)) for row in wave]
                 for index in sorted(range(len(wave)), key=costs.__getitem__, reverse=True):
                     worker = min(range(len(clients)), key=loads.__getitem__)
                     shards[worker].append(wave[index])
@@ -1556,6 +1555,16 @@ def _run_cache_inline(
             "completed_rows": sum(c.completed_row_count for c in clients),
             "submitted_rows": sum(c.submitted_row_count for c in clients),
         }), flush=True)
+
+
+def _cache_work_tokens(row, misses_only):
+    # Materialization has already removed stale native caches. The worker
+    # still validates every selected sample against the collection evidence.
+    from self_summarization_agent.trajectory import TOKEN_CACHE_FIELD
+    return sum(len((record.get("collection_tokens") or {}).get("full_token_ids", []))
+               for record in row["trajectory_records"]
+               if not misses_only or (not record.get(TOKEN_CACHE_FIELD)
+                                      and record.get("turn_id") in row["turn_rewards"]))
 
 
 def _rescore_rows(client, rows):

@@ -348,7 +348,9 @@ def run_train_step(
     ensure_dir(output_checkpoint)
     print(f"[train_step] Saving checkpoint to {output_checkpoint}", flush=True)
     _write_training_progress(progress, "checkpoint_save_start", output_checkpoint=str(output_checkpoint))
+    save_started = time.monotonic()
     trainer.save_checkpoint(str(output_checkpoint))
+    save_seconds = time.monotonic() - save_started
     is_main = int(os.environ.get("RANK", "0")) == 0
     if is_main:
         if config.training.value.separate:
@@ -385,6 +387,7 @@ def run_train_step(
             "mean_policy_kl": getattr(metrics, "mean_policy_kl", 0.0),
             "clip_fraction": getattr(metrics, "clip_fraction", 0.0),
             "avg_summary_tokens": _average_summary_tokens(rows),
+            "actor/save_and_teardown_seconds": save_seconds,
         }
         metrics_payload.update(getattr(metrics, "extra_metrics", {}) or {})
         append_jsonl(metrics_path, metrics_payload)
