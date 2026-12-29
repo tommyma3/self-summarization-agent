@@ -13,6 +13,7 @@ from typing import Any
 
 import yaml
 
+from self_summarization_agent.jsonl_io import load_rollout_rows as _load_rollout_rows
 from self_summarization_agent.checkpoints import checkpoint_id_from_path, mark_checkpoint_complete
 from self_summarization_agent.separate_value import (
     ADVANTAGES, CRITIC_DIR, CRITIC_MANIFEST, PAIR_MANIFEST, atomic_json,
@@ -36,23 +37,6 @@ from self_summarization_agent.value_model import (
     VALUE_HEAD_MANIFEST_FILENAME,
     migrate_compaction_value_head_sidecar,
 )
-
-
-def _load_rollout_rows(path: str | Path) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    with Path(path).open("r", encoding="utf-8") as handle:
-        for line_number, line in enumerate(handle, start=1):
-            stripped = line.strip()
-            if not stripped:
-                continue
-            try:
-                row = json.loads(stripped)
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"Invalid rollout JSON on line {line_number}: {exc}") from exc
-            if not isinstance(row, dict):
-                raise ValueError(f"Rollout row {line_number} must be a JSON object")
-            rows.append(row)
-    return rows
 
 
 def _average_summary_tokens(rows: list[dict[str, Any]]) -> float:

@@ -14,6 +14,8 @@ import json
 from pathlib import Path
 import re
 
+from self_summarization_agent.jsonl_io import open_jsonl, rollout_path
+
 import numpy as np
 import matplotlib
 matplotlib.use('Agg')
@@ -47,7 +49,7 @@ def write_csv(path, rows):
 
 def compact_rows(path):
     rows = []
-    with path.open('rb') as f:
+    with open_jsonl(path, binary=True) as f:
         for line in f:
             if not line.strip():
                 continue
@@ -124,7 +126,7 @@ def main():
         phases[method] = jsonl(out / f'{method}-phase_timings.jsonl')
         per_question[method], train[method] = {}, {}
         for iteration, metric in sorted(ev[method].items()):
-            path = run / 'rollouts' / f'iteration-{iteration:05d}.eval.jsonl'
+            path = rollout_path(run / 'rollouts' / f'iteration-{iteration:05d}.eval.jsonl')
             rows = compact_rows(path)
             byid = {r['query_id']: r for r in rows}
             assert len(byid) == len(rows) == metric['eval_total']
@@ -137,7 +139,7 @@ def main():
             if iteration % 5 == 0:
                 print(f'{method}: verified evaluation checkpoint {iteration}', flush=True)
         for update in sorted(steps[method]):
-            path = run / 'rollouts' / f'iteration-{update:05d}.judged.jsonl'
+            path = rollout_path(run / 'rollouts' / f'iteration-{update:05d}.judged.jsonl')
             if not path.is_file():
                 continue
             rows = compact_rows(path)

@@ -7,6 +7,7 @@ import subprocess
 from pathlib import Path
 from typing import Any, Iterable
 
+from self_summarization_agent.jsonl_io import open_jsonl
 from self_summarization_agent.chat_template import REPO_ROOT, load_chat_template
 from self_summarization_agent.config import VLLM_SERVER_BACKENDS
 from self_summarization_agent.rewards import BINARY_REWARD
@@ -42,7 +43,7 @@ def _retired_profile_source() -> str | None:
 def saved_collection_profile(path: Path | None) -> str | None:
     if path is None or not path.is_file():
         return None
-    with path.open(encoding="utf-8") as rows:
+    with open_jsonl(path) as rows:
         for line in rows:
             if line.strip():
                 row = json.loads(line)
@@ -108,7 +109,7 @@ def validate_artifact_lineage(paths: Iterable[Path | None], *, config: Any, chec
         if path is None or not Path(path).is_file():
             continue
         expected = None
-        with Path(path).open(encoding="utf-8") as handle:
+        with open_jsonl(path) as handle:
             for number, line in enumerate(handle, 1):
                 if not line.strip():
                     continue

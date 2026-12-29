@@ -13,6 +13,7 @@ import time
 
 import yaml
 
+from self_summarization_agent.jsonl_io import rollout_path
 from self_summarization_agent.config import config_to_dict, load_train_config, parse_cli_overrides
 
 
@@ -84,11 +85,12 @@ def _run(config, actor, output, resume, command_runner, fitter, allowed_queries)
             if config_to_dict(saved) != config_to_dict(collection_config):
                 raise ValueError("Pretraining collection configuration changed")
         collection_path.write_text(content)
-        rollouts = output / "rollouts.cached.jsonl"
+        compress = config.collection.compress_rollouts
+        rollouts = rollout_path(output / "rollouts.cached.jsonl", compress=compress)
         command = [sys.executable, "-m", "self_summarization_agent.merged_collect_step",
                    "--config", str(collection_path), "--checkpoint", str(actor),
-                   "--train-raw-output", str(output / "rollouts.raw.jsonl"),
-                   "--train-judged-output", str(output / "rollouts.judged.jsonl"),
+                   "--train-raw-output", str(rollout_path(output / "rollouts.raw.jsonl", compress=compress)),
+                   "--train-judged-output", str(rollout_path(output / "rollouts.judged.jsonl", compress=compress)),
                    "--train-cached-output", str(rollouts), "--sample-seed", str(settings.seed)]
         if resume:
             command.append("--resume")

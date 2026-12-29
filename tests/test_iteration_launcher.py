@@ -24,6 +24,7 @@ from self_summarization_agent.config import (
     TrainingConfig,
     sampling_profile_id,
 )
+from self_summarization_agent.jsonl_io import write_jsonl
 from self_summarization_agent.iteration_launcher import (
     _expected_eval_rollout_count,
     _has_complete_cached_rollouts,
@@ -118,7 +119,7 @@ def write_raw_rollouts(path: Path, checkpoint_id: str, count: int) -> None:
         }
         for index in range(count)
     ]
-    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    write_jsonl(path, rows)
 
 
 def write_judged_rollouts(path: Path, checkpoint_id: str, count: int) -> None:
@@ -137,7 +138,7 @@ def write_judged_rollouts(path: Path, checkpoint_id: str, count: int) -> None:
         }
         for index in range(count)
     ]
-    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    write_jsonl(path, rows)
 
 
 def training_cache(*, version: int = TOKEN_CACHE_VERSION) -> dict:
@@ -195,7 +196,7 @@ def write_cached_rollouts(path: Path, checkpoint_id: str, count: int, *, cache_v
         }
         for index in range(count)
     ]
-    path.write_text("".join(json.dumps(row) + "\n" for row in rows), encoding="utf-8")
+    write_jsonl(path, rows)
 
 
 def test_complete_cached_rollouts_requires_current_training_cache(tmp_path: Path) -> None:
@@ -346,13 +347,13 @@ def test_iteration_launcher_runs_merged_collect_then_train_and_advances_latest(t
     assert next_checkpoint == (latest_root / "checkpoints" / "iteration-00001").resolve()
     assert "self_summarization_agent.merged_collect_step" in calls[0]
     assert "self_summarization_agent.train_step" in calls[1]
-    assert str(latest_root / "rollouts" / "iteration-00001.raw.jsonl") in calls[0]
+    assert str(latest_root / "rollouts" / "iteration-00001.raw.jsonl.xz") in calls[0]
     assert "--train-raw-output" in calls[0]
     assert "--train-judged-output" in calls[0]
     assert "--train-cached-output" in calls[0]
     assert "--sample-seed" in calls[0]
     assert str(config.experiment.seed + 1) in calls[0]
-    assert str(latest_root / "rollouts" / "iteration-00001.jsonl") in calls[1]
+    assert str(latest_root / "rollouts" / "iteration-00001.jsonl.xz") in calls[1]
     assert resolve_latest_checkpoint(latest_root).checkpoint_id == "iteration-00001"
     timing_rows = [
         json.loads(line)
@@ -367,6 +368,7 @@ def test_iteration_launcher_runs_merged_collect_then_train_and_advances_latest(t
 def test_iteration_launcher_merged_collect_handles_all_sequential_outputs(tmp_path: Path) -> None:
     """Merged collection produces raw, judged, and cached outputs sequentially."""
     config = train_config(tmp_path)
+    config.collection.compress_rollouts = False
     latest_root = tmp_path / "artifacts" / "train" / "demo"
     initial_checkpoint = latest_root / "checkpoints" / "iteration-00000"
     write_fake_checkpoint(initial_checkpoint)
@@ -401,7 +403,7 @@ def test_iteration_launcher_merged_collect_handles_all_sequential_outputs(tmp_pa
     )
 
     assert "self_summarization_agent.merged_collect_step" in calls[0]
-    assert "--train-judged-output" in calls[0]
+    assert str(latest_root / "rollouts" / "iteration-00001.judged.jsonl") in calls[0]
     assert all("self_summarization_agent.judge_step" not in command for command in calls)
     assert all("self_summarization_agent.cache_step" not in command for command in calls)
     timing_rows = [
@@ -493,9 +495,9 @@ def test_iteration_launcher_merged_collect_includes_both_splits(tmp_path: Path) 
 
     merged_command = calls[0]
     assert "self_summarization_agent.merged_collect_step" in merged_command
-    assert str(latest_root / "rollouts" / "iteration-00000.eval.raw.jsonl") in merged_command
+    assert str(latest_root / "rollouts" / "iteration-00000.eval.raw.jsonl.xz") in merged_command
     assert "--eval-raw-output" in merged_command
-    assert str(latest_root / "rollouts" / "iteration-00001.raw.jsonl") in merged_command
+    assert str(latest_root / "rollouts" / "iteration-00001.raw.jsonl.xz") in merged_command
     assert "--train-raw-output" in merged_command
     assert "--eval-metrics-output" in merged_command
     assert "--eval-iteration" in merged_command
@@ -529,7 +531,7 @@ def test_checkpoint_evaluation_runs_final_eval_without_training(tmp_path: Path) 
     assert checkpoint == final_checkpoint.resolve()
     assert "self_summarization_agent.rollout_collection" in calls[0]
     assert "--split" in calls[0] and "eval" in calls[0]
-    assert str(latest_root / "rollouts" / "iteration-00010.eval.raw.jsonl") in calls[0]
+    assert str(latest_root / "rollouts" / "iteration-00010.eval.raw.jsonl.xz") in calls[0]
     assert "self_summarization_agent.judge_step" in calls[1]
     assert "self_summarization_agent.eval_metrics" in calls[2]
     assert calls[2][calls[2].index("--iteration") + 1] == "10"
@@ -860,15 +862,16 @@ def test_iteration_launcher_skips_merged_collect_when_all_outputs_exist(tmp_path
     assert all("self_summarization_agent.merged_collect_step" not in command for command in calls)
 
 
-def test_iteration_launcher_resume_after_train_cache_runs_training_next(tmp_path: Path) -> None:
+@pytest.mark.parametrize("suffix", [".jsonl", ".jsonl.xz"])
+def test_iteration_launcher_resume_after_train_cache_runs_training_next(tmp_path: Path, suffix: str) -> None:
     config = train_config(tmp_path)
     latest_root = tmp_path / "artifacts" / "train" / "demo"
     initial_checkpoint = latest_root / "checkpoints" / "iteration-00000"
     write_fake_checkpoint(initial_checkpoint)
     write_latest_checkpoint(latest_root, initial_checkpoint)
-    write_raw_rollouts(latest_root / "rollouts" / "iteration-00001.raw.jsonl", "iteration-00000", count=2)
-    write_judged_rollouts(latest_root / "rollouts" / "iteration-00001.judged.jsonl", "iteration-00000", count=2)
-    write_cached_rollouts(latest_root / "rollouts" / "iteration-00001.jsonl", "iteration-00000", count=2)
+    write_raw_rollouts(latest_root / "rollouts" / f"iteration-00001.raw{suffix}", "iteration-00000", count=2)
+    write_judged_rollouts(latest_root / "rollouts" / f"iteration-00001.judged{suffix}", "iteration-00000", count=2)
+    write_cached_rollouts(latest_root / "rollouts" / f"iteration-00001{suffix}", "iteration-00000", count=2)
     calls = []
 
     def runner(command):
@@ -898,7 +901,7 @@ def test_iteration_launcher_resume_after_train_cache_runs_training_next(tmp_path
             "--checkpoint",
             str(initial_checkpoint.resolve()),
             "--rollouts",
-            str(latest_root / "rollouts" / "iteration-00001.jsonl"),
+            str(latest_root / "rollouts" / f"iteration-00001{suffix}"),
             "--output-checkpoint",
             str(latest_root / "checkpoints" / ".iteration-00001.incomplete"),
             "--output-checkpoint-id",
@@ -946,7 +949,7 @@ def test_iteration_launcher_resume_with_completed_update_collects_missing_preupd
 
     assert "self_summarization_agent.merged_collect_step" in calls[0]
     assert "--eval-raw-output" in calls[0]
-    assert str(latest_root / "rollouts" / "iteration-00000.eval.raw.jsonl") in calls[0]
+    assert str(latest_root / "rollouts" / "iteration-00000.eval.raw.jsonl.xz") in calls[0]
     assert "--resume" in calls[0]
 
 

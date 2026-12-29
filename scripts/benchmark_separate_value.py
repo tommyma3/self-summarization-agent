@@ -9,6 +9,8 @@ from pathlib import Path
 import random
 import time
 
+from self_summarization_agent.jsonl_io import open_jsonl
+
 import torch
 
 from self_summarization_agent.config import load_train_config
@@ -45,7 +47,7 @@ def main():
     # early-finishing episodes and miss post-compaction states entirely.
     rows = []
     rng = random.Random(config.training.value.seed)
-    with args.rollouts.open() as stream:
+    with open_jsonl(args.rollouts) as stream:
         for index, line in enumerate(stream):
             slot = index if index < args.rollout_limit else rng.randrange(index + 1)
             if slot < args.rollout_limit:

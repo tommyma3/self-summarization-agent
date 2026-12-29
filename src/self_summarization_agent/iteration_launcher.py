@@ -14,6 +14,7 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 from urllib import request
 
+from self_summarization_agent.jsonl_io import open_jsonl, rollout_path
 from self_summarization_agent.checkpoints import (
     advance_latest_checkpoint,
     checkpoint_id_from_path,
@@ -382,7 +383,7 @@ def _promote_staged_checkpoint(
 
 def _load_jsonl(path: Path) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    with path.open("r", encoding="utf-8") as handle:
+    with open_jsonl(path) as handle:
         for line_number, line in enumerate(handle, start=1):
             stripped = line.strip()
             if not stripped:
@@ -724,10 +725,11 @@ def run_checkpoint_evaluation(
     current = resolve_latest_checkpoint(train_dir)
     migrate_compaction_value_head_sidecar(current.path)
     rollouts_dir = ensure_dir(train_dir / "rollouts")
+    compress = config.collection.compress_rollouts
     eval_metrics_path = train_dir / "eval_metrics.jsonl"
     phase_timings_path = train_dir / "phase_timings.jsonl"
-    eval_raw_rollout_path = rollouts_dir / f"iteration-{iteration:05d}.eval.raw.jsonl"
-    eval_judged_rollout_path = rollouts_dir / f"iteration-{iteration:05d}.eval.jsonl"
+    eval_raw_rollout_path = rollout_path(rollouts_dir / f"iteration-{iteration:05d}.eval.raw.jsonl", compress=compress)
+    eval_judged_rollout_path = rollout_path(rollouts_dir / f"iteration-{iteration:05d}.eval.jsonl", compress=compress)
     eval_sampling_profile_id = sampling_profile_id(
         resolved_rollout_sampling_profile(config, split="eval")
     )
@@ -882,8 +884,8 @@ def _initial_pretrained_critic(config, *, actor, train_dir, config_path, iterati
         raise ValueError("Automatic value pretraining requires startup or the first iteration and vllm_offline rollouts")
     if settings.reuse_rollouts_path is not None:
         reused = Path(settings.reuse_rollouts_path).resolve()
-        if reused in {(train_dir / "rollouts" / f"iteration-00001{suffix}").resolve()
-                      for suffix in (".raw.jsonl", ".judged.jsonl", ".jsonl")}:
+        if reused in {(train_dir / "rollouts" / f"iteration-00001{suffix}{extension}").resolve()
+                      for suffix in (".raw.jsonl", ".judged.jsonl", ".jsonl") for extension in ("", ".xz")}:
             raise ValueError("Pretraining data must be separate from the first actor-update batch")
     from self_summarization_agent.value_pretraining import completed_pretraining, MANIFEST
     output = train_dir / "value_pretraining"
@@ -961,16 +963,17 @@ def run_training_iteration(
     migrate_compaction_value_head_sidecar(current.path)
     should_resume = resume or resume_rollouts
     rollouts_dir = ensure_dir(train_dir / "rollouts")
+    compress = config.collection.compress_rollouts
     checkpoints_dir = ensure_dir(train_dir / "checkpoints")
     metrics_path = train_dir / "step_metrics.jsonl"
     eval_metrics_path = train_dir / "eval_metrics.jsonl"
     phase_timings_path = train_dir / "phase_timings.jsonl"
-    raw_rollout_path = rollouts_dir / f"iteration-{iteration:05d}.raw.jsonl"
-    judged_rollout_path = rollouts_dir / f"iteration-{iteration:05d}.judged.jsonl"
-    cached_rollout_path = rollouts_dir / f"iteration-{iteration:05d}.jsonl"
+    raw_rollout_path = rollout_path(rollouts_dir / f"iteration-{iteration:05d}.raw.jsonl", compress=compress)
+    judged_rollout_path = rollout_path(rollouts_dir / f"iteration-{iteration:05d}.judged.jsonl", compress=compress)
+    cached_rollout_path = rollout_path(rollouts_dir / f"iteration-{iteration:05d}.jsonl", compress=compress)
     eval_iteration = iteration - 1
-    eval_raw_rollout_path = rollouts_dir / f"iteration-{eval_iteration:05d}.eval.raw.jsonl"
-    eval_judged_rollout_path = rollouts_dir / f"iteration-{eval_iteration:05d}.eval.jsonl"
+    eval_raw_rollout_path = rollout_path(rollouts_dir / f"iteration-{eval_iteration:05d}.eval.raw.jsonl", compress=compress)
+    eval_judged_rollout_path = rollout_path(rollouts_dir / f"iteration-{eval_iteration:05d}.eval.jsonl", compress=compress)
     eval_sampling_profile_id = sampling_profile_id(
         resolved_rollout_sampling_profile(config, split="eval")
     )
@@ -997,7 +1000,7 @@ def run_training_iteration(
         expected_profile = sampling_profile_id(resolved_rollout_sampling_profile(config, split="train"))
         for path in (raw_rollout_path, judged_rollout_path, cached_rollout_path):
             if path.is_file():
-                with path.open() as stream:
+                with open_jsonl(path) as stream:
                     for line in stream:
                         if line.strip() and json.loads(line).get("sampling_profile_id") != expected_profile:
                             raise ValueError("Existing first-update rollouts use the wrong pretraining sampling seed")

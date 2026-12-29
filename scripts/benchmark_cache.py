@@ -5,6 +5,8 @@ import json
 from pathlib import Path
 import time
 
+from self_summarization_agent.jsonl_io import open_jsonl
+
 import torch
 
 from self_summarization_agent.cache_scorer import (
@@ -86,7 +88,7 @@ def main():
         parser.error("Choose positive budgets, repeats and an unused output path")
     cfg = load_train_config(args.config)
     checkpoint = args.checkpoint.resolve(strict=True)
-    with args.rollouts.open() as stream:
+    with open_jsonl(args.rollouts) as stream:
         rows = [json.loads(line) for line in stream if line.strip()]
     if not rows or any(Path(row["policy_checkpoint_path"]).resolve() != checkpoint for row in rows):
         parser.error("Supply a nonempty cached sample from this checkpoint")

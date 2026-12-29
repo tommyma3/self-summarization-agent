@@ -50,7 +50,7 @@ def test_collect_exact_budget_no_eval_and_resume_forwarding(tmp_path, monkeypatc
         calls.append(command)
         return 0
     def fit(config, actor, rollouts, output, allowed_queries, **kwargs):
-        assert calls and rollouts == output / 'rollouts.cached.jsonl'
+        assert calls and rollouts == output / 'rollouts.cached.jsonl.xz'
         raise RuntimeError('interrupted fitter')
     output = tmp_path / 'warmup'
     for resume in (False, True):

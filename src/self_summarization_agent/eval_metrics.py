@@ -5,13 +5,14 @@ import json
 from pathlib import Path
 from typing import Any
 
+from self_summarization_agent.jsonl_io import open_jsonl
 from self_summarization_agent.rewards import BINARY_REWARD, VOLUNTARY_STOPPING
 from self_summarization_agent.launcher_utils import append_jsonl, utc_timestamp
 
 
 def _load_rows(path: str | Path) -> list[dict[str, Any]]:
     rows: list[dict[str, Any]] = []
-    with Path(path).open("r", encoding="utf-8") as handle:
+    with open_jsonl(path) as handle:
         for line_number, line in enumerate(handle, start=1):
             stripped = line.strip()
             if not stripped:

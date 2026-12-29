@@ -13,6 +13,8 @@ import matplotlib.pyplot as plt
 from scipy.stats import binomtest
 from analyze_gae_ppo_vs_grpo import compact_rows, jsonl, write_csv
 
+from self_summarization_agent.jsonl_io import rollout_path
+
 ROOT = Path(__file__).resolve().parents[1]
 OUT = ROOT / 'docs/analysis/token-segment-grpo-assets'
 RUNS = {'token': 'qwen-bcplus-token-mc-ppo', 'gae': 'qwen-bcplus-compact-separate-gae-ppo', 'grpo': 'qwen-bcplus-train'}
@@ -113,7 +115,7 @@ def main():
         outcomes[method] = {}
         for metric in ev[method]:
             i = metric['iteration']
-            rows = compact_rows(run/'rollouts'/f'iteration-{i:05d}.eval.jsonl')
+            rows = compact_rows(rollout_path(run/'rollouts'/f'iteration-{i:05d}.eval.jsonl'))
             byid = {r['query_id']:r for r in rows}
             assert len(rows) == len(byid) == metric['eval_total'] == 100
             assert sum(r['outcome']=='correct_answer' for r in rows) == metric['eval_correct']
@@ -127,7 +129,7 @@ def main():
             if i%10==0: print(method,'verified eval',i,flush=True)
         training[method] = {}
         for u in range(1,31):
-            rows = compact_rows(run/'rollouts'/f'iteration-{u:05d}.judged.jsonl')
+            rows = compact_rows(rollout_path(run/'rollouts'/f'iteration-{u:05d}.judged.jsonl'))
             assert len(rows)==200
             ids = sorted({r['query_id'] for r in rows})
             assert len(ids)==50 and not set(ids)&set(reference)

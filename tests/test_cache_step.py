@@ -574,3 +574,24 @@ def test_batched_cache_preserves_sparse_logits_and_input_order():
     scorer.max_sequence_length = 8
     with pytest.raises(ValueError, match="never truncated"):
         batched_scores(scorer, samples, 8, 8)
+
+
+def test_compressed_cache_resume_appends_only_missing_rows(tmp_path: Path) -> None:
+    from self_summarization_agent.jsonl_io import append_jsonl, load_rollout_rows
+
+    checkpoint = tmp_path / "step-00001"
+    checkpoint.mkdir()
+    judged = tmp_path / "judged.jsonl.xz"
+    cached = tmp_path / "cached.jsonl.xz"
+    scorer = FakeScorer()
+    args = dict(checkpoint_path=checkpoint, rollout_path=judged, output_path=cached, scorer=scorer)
+    append_jsonl(judged, judged_row("q1", 0))
+    run_cache_step(train_config(tmp_path), **args)
+    prefix = cached.read_bytes()
+    inode = cached.stat().st_ino
+    append_jsonl(judged, judged_row("q2", 1))
+    run_cache_step(train_config(tmp_path), resume=True, **args)
+    assert cached.stat().st_ino == inode
+    assert cached.read_bytes().startswith(prefix)
+    assert [r["query_id"] for r in load_rollout_rows(cached)] == ["q1", "q2"]
+    assert scorer.seen_batches == [["trajectory-1"], ["trajectory-1"]]

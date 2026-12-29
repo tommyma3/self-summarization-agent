@@ -12,6 +12,7 @@ import random
 import time
 from typing import Any
 
+from self_summarization_agent.jsonl_io import open_jsonl
 from self_summarization_agent.bcplus_backend import build_backend
 from self_summarization_agent.checkpoints import checkpoint_id_from_path, resolve_latest_checkpoint
 from self_summarization_agent.config import (
@@ -86,7 +87,7 @@ def _load_completed_rollout_keys(
         return set()
 
     completed_keys: set[tuple[str, int]] = set()
-    with rollout_path.open("r", encoding="utf-8") as handle:
+    with open_jsonl(rollout_path) as handle:
         for line_number, line in enumerate(handle, start=1):
             if not line.strip():
                 continue

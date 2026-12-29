@@ -12,9 +12,11 @@ import math
 from pathlib import Path
 import re
 
+from self_summarization_agent.jsonl_io import open_jsonl, rollout_path
+
 
 def read_jsonl(path):
-    with path.open() as stream:
+    with open_jsonl(path) as stream:
         for line in stream:
             if line.strip():
                 yield json.loads(line)
@@ -85,8 +87,8 @@ def audit_judges(run, max_iteration):
     mismatches = []
     examples = []
     per_file = []
-    for path in sorted((run / 'rollouts').glob('*.jsonl')):
-        if not (path.name.endswith('.judged.jsonl') or path.name.endswith('.eval.jsonl')):
+    for path in sorted((run / 'rollouts').glob('*.jsonl*')):
+        if not path.name.removesuffix('.xz').endswith(('.judged.jsonl', '.eval.jsonl')):
             continue
         iteration = int(path.name.split('.')[0].split('-')[-1])
         if iteration > max_iteration:
@@ -144,7 +146,7 @@ def audit_evidence(run, dataset_path, iterations):
             if split == 'train' and iteration == 0:
                 continue
             name = f'iteration-{iteration:05d}' + ('.judged.jsonl' if split == 'train' else '.eval.jsonl')
-            path = run / 'rollouts' / name
+            path = rollout_path(run / 'rollouts' / name)
             if not path.is_file():
                 continue
             stats = Counter()

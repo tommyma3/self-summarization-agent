@@ -14,6 +14,7 @@ import time
 from self_summarization_agent.checkpoints import checkpoint_id_from_path
 from self_summarization_agent.collection_contract import collection_profile_id, validate_artifact_lineage
 from self_summarization_agent.config import resolved_rollout_sampling_profile, runtime_config_identity, sampling_profile_id
+from self_summarization_agent.jsonl_io import open_jsonl, rollout_path
 from self_summarization_agent.rewards import BINARY_REWARD, correct_answer_reward, read_rollout_reward
 from self_summarization_agent.separate_value import (
     CRITIC_MANIFEST, CRITIC_STATE, atomic_json, digest, model_files_complete,
@@ -151,8 +152,17 @@ def prepare_dataset(config, actor, path, allowed_queries):
 
 def _read_dataset(output):
     body = json.loads((output / DATASET).read_text())
-    if (body.get("digest") != digest({k: v for k, v in body.items() if k != "digest"})
-            or body["source_digest"] != file_digest(body["source"])):
+    if body.get("digest") != digest({k: v for k, v in body.items() if k != "digest"}):
+        raise ValueError("Pretraining dataset changed")
+    source = Path(body["source"])
+    if source.suffix == ".jsonl" and not source.exists():
+        # A published pretraining fingerprint binds the original path and bytes.
+        # A lossless migration must still match that exact, uncompressed digest.
+        with open_jsonl(rollout_path(source), binary=True) as stream:
+            actual = hashlib.file_digest(stream, "sha256").hexdigest()
+    else:
+        actual = file_digest(source)
+    if body["source_digest"] != actual:
         raise ValueError("Pretraining dataset changed")
     return body
 

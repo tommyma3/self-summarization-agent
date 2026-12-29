@@ -266,6 +266,30 @@ python -m self_summarization_agent.train_step --config configs/train/default.yam
 python -m self_summarization_agent.iteration_launcher --config configs/train/default.yaml --iteration 1 --latest-root /path/to/train-artifacts --resume
 ```
 
+#### Artifact storage
+
+The iteration launcher and critic warmup write new raw, judged, cached and
+evaluation rollouts as `*.jsonl.xz` by default. Each appended row is a separate
+lossless XZ stream. Decompression returns ordinary UTF-8 JSON Lines with the
+full trajectory, sampled token IDs, masks and logprobs. Read a file with
+`xz -dc FILE.jsonl.xz` or the project's `jsonl_io.open_jsonl`. Metrics stay plain.
+
+Use `--set collection.compress_rollouts=false` for new plain JSONL files.
+Resume keeps the existing format of each file and rejects ambiguous paths
+where both formats exist. Standalone collection, judging and caching commands
+use the requested filename, so give outputs a `.jsonl.xz` suffix to compress them.
+
+If a completed critic warmup references a plain `.jsonl` file that has since
+been compressed, the loader checks the decompressed bytes of its `.jsonl.xz`
+replacement against the original SHA-256 digest. Keep the original manifest
+and preserve every byte, including whitespace, when migrating such files.
+
+Checkpoint export hard-links each file in verl's `huggingface/` directory to
+the vLLM checkpoint root when the filesystem supports it. Both names share
+the same data, so treat published files as immutable. Filesystems without
+hard links use copies. Separate critic and optimizer state retain their
+original formats.
+
 For the intended GPU run:
 
 - each iteration's eval-then-train collection uses one collection-scoped FAISS worker; it is shut down and joined together with the policy collection boundary before judging begins

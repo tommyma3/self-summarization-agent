@@ -2,10 +2,10 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import replace
-import json
 from pathlib import Path
 from typing import Any
 
+from self_summarization_agent.jsonl_io import load_rollout_rows as _load_rollout_rows, write_jsonl
 from self_summarization_agent.checkpoints import checkpoint_id_from_path
 from self_summarization_agent.config import load_train_config, parse_cli_overrides
 from self_summarization_agent.launcher_utils import append_jsonl, ensure_dir
@@ -22,23 +22,6 @@ from self_summarization_agent.trajectory import (
     is_training_cache_current,
     record_has_training_tokens,
 )
-
-
-def _load_rollout_rows(path: str | Path) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    with Path(path).open("r", encoding="utf-8") as handle:
-        for line_number, line in enumerate(handle, start=1):
-            stripped = line.strip()
-            if not stripped:
-                continue
-            try:
-                row = json.loads(stripped)
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"Invalid rollout JSON on line {line_number}: {exc}") from exc
-            if not isinstance(row, dict):
-                raise ValueError(f"Rollout row {line_number} must be a JSON object")
-            rows.append(row)
-    return rows
 
 
 def _rollout_key(row: dict[str, Any], *, index: int) -> tuple[str, int]:
@@ -188,9 +171,9 @@ def _completed_cached_rows(
     expected_checkpoint_id: str,
     train_compaction_tokens: bool = True,
     retain_critic_only_states: bool = False,
-) -> dict[tuple[str, int], dict[str, Any]]:
+) -> tuple[dict[tuple[str, int], dict[str, Any]], int]:
     if not path.exists():
-        return {}
+        return {}, 0
     rows = _load_rollout_rows(path)
     completed: dict[tuple[str, int], dict[str, Any]] = {}
     for index, row in enumerate(rows, start=1):
@@ -211,14 +194,21 @@ def _completed_cached_rows(
                 retain_critic_only_states=retain_critic_only_states,
             )
             completed[key] = row
-    return completed
+    return completed, len(rows)
 
 
-def _write_cached_rows(path: Path, rows: list[dict[str, Any]]) -> None:
-    if path.exists():
-        path.unlink()
-    for row in rows:
-        append_jsonl(path, row)
+def _restore_cache_order(
+    path: Path,
+    rows: list[dict[str, Any]],
+    completed: dict[tuple[str, int], dict[str, Any]],
+    previous_count: int,
+) -> None:
+    # Already-valid rows can stay byte-for-byte in place. Only recompress when
+    # a stale entry must be removed or the source ordering changed.
+    keys = (_rollout_key(row, index=i) for i, row in enumerate(rows, 1))
+    ordered = [key for key in keys if key in completed]
+    if previous_count != len(completed) or ordered != list(completed):
+        write_jsonl(path, (completed[key] for key in ordered))
 
 
 def _samples_to_rescore(row: dict[str, Any]) -> list[RLSample]:
@@ -317,7 +307,7 @@ def run_cache_step(
     ensure_dir(output.parent)
     completed_keys: set[tuple[str, int]] = set()
     if resume:
-        completed_rows = _completed_cached_rows(
+        completed_rows, previous_count = _completed_cached_rows(
             output,
             expected_checkpoint_id=checkpoint_id,
             train_compaction_tokens=config.training.train_compaction_tokens,
@@ -330,12 +320,7 @@ def run_cache_step(
         unexpected_keys = sorted(completed_keys - expected_keys)
         if unexpected_keys:
             raise ValueError(f"Cached output contains unexpected rollout keys: {unexpected_keys!r}")
-        ordered_completed_rows = [
-            completed_rows[key]
-            for index, row in enumerate(rows, start=1)
-            if (key := _rollout_key(row, index=index)) in completed_rows
-        ]
-        _write_cached_rows(output, ordered_completed_rows)
+        _restore_cache_order(output, rows, completed_rows, previous_count)
     elif output.exists():
         output.unlink()
 

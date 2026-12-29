@@ -11,6 +11,8 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
+from self_summarization_agent.jsonl_io import rollout_path
+
 import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
@@ -63,7 +65,7 @@ def snapshot():
     for method in ['no_loss', '24k']:
         ev = read_jsonl(OUT / f'{method}-eval_metrics.jsonl')
         for i in [0, ev[-1]['iteration']]:
-            path = ROOT / 'artifacts/train' / RUNS[method] / 'rollouts' / f'iteration-{i:05d}.eval.jsonl'
+            path = rollout_path(ROOT / 'artifacts/train' / RUNS[method] / 'rollouts' / f'iteration-{i:05d}.eval.jsonl')
             rows = compact_rows(path)
             assert len(rows) == ev[i]['eval_total'] == 50
             assert sum(r['outcome'] == 'correct_answer' for r in rows) == ev[i]['eval_correct']

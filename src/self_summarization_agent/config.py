@@ -218,6 +218,7 @@ def runtime_config_identity(config: RuntimeConfig) -> dict[str, Any]:
 class CollectionConfig:
     train_task_count: int | None = None
     eval_task_count: int | None = None
+    compress_rollouts: bool = True
 
 
 @dataclass(slots=True)

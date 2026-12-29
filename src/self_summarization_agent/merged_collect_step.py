@@ -44,6 +44,7 @@ from self_summarization_agent.cache_step import (
     _attach_training_caches,
     _samples_to_rescore,
     _completed_cached_rows,
+    _restore_cache_order,
     _load_rollout_rows,
     _materialize_rollout_native_training_caches,
     _row_has_current_training_cache,
@@ -1429,26 +1430,14 @@ def _run_cache_inline(
     ensure_dir(cached_output_path.parent)
     completed_keys: set[tuple[str, int]] = set()
     if resume:
-        completed_rows = _completed_cached_rows(
+        completed_rows, previous_count = _completed_cached_rows(
             cached_output_path,
             expected_checkpoint_id=checkpoint_id,
             train_compaction_tokens=config.training.train_compaction_tokens,
             **_critic_only_cache_kwargs(config),
         )
         completed_keys = set(completed_rows)
-        # Write back completed rows to preserve resume ordering
-        ordered = [
-            completed_rows[(row.get("query_id"), row.get("rollout_index"))]
-            for row in rows
-            if (
-                isinstance(row.get("query_id"), str)
-                and isinstance(row.get("rollout_index"), int)
-                and (row["query_id"], row["rollout_index"]) in completed_rows
-            )
-        ]
-        cached_output_path.unlink(missing_ok=True)
-        for r in ordered:
-            append_jsonl(cached_output_path, r)
+        _restore_cache_order(cached_output_path, rows, completed_rows, previous_count)
     elif cached_output_path.exists():
         cached_output_path.unlink()
 

@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import time
 
+from self_summarization_agent.jsonl_io import rollout_path
 from self_summarization_agent.config import load_train_config
 from self_summarization_agent.rewards import BINARY_REWARD, skip_rollout_samples, validate_reward_profile
 from self_summarization_agent.separate_value import (
@@ -41,7 +42,7 @@ def evaluate_on_eval_collection(critic, rollouts_path, checkpoint_name):
     from self_summarization_agent.value_diagnostics import value_diagnostics
 
     started = time.monotonic()
-    eval_path = Path(rollouts_path).parent / f"{checkpoint_name}.eval.jsonl"
+    eval_path = rollout_path(Path(rollouts_path).parent / f"{checkpoint_name}.eval.jsonl", compress=False)
     tags = {f"{EVALSET_PREFIX}/policy_id": checkpoint_name,
             f"{EVALSET_PREFIX}/data_policy_id": checkpoint_name,
             f"{EVALSET_PREFIX}/rollout_path": str(eval_path.resolve())}

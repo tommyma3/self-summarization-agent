@@ -182,3 +182,24 @@ def test_rollout_engine_seed_validation(backend, seed):
     from self_summarization_agent.config import RolloutConfig
     with pytest.raises(ValueError, match='sampling_seed'):
         RolloutConfig(backend=backend, sampling_seed=seed)
+
+
+def test_migrated_pretraining_source_still_requires_original_bytes(tmp_path):
+    import lzma
+
+    plain = tmp_path / "rollouts.cached.jsonl"
+    original = b'{"query_id": "q1"}\n{"query_id": "q2"}\n'
+    plain.write_bytes(original)
+    manifest = {"source": str(plain), "source_digest": module.file_digest(plain)}
+    manifest["digest"] = digest(manifest)
+    path = tmp_path / module.DATASET
+    path.write_text(json.dumps(manifest))
+    assert module._read_dataset(tmp_path) == manifest
+
+    compressed = tmp_path / "rollouts.cached.jsonl.xz"
+    compressed.write_bytes(b"".join(lzma.compress(line) for line in original.splitlines(keepends=True)))
+    plain.unlink()
+    assert module._read_dataset(tmp_path) == manifest
+    compressed.write_bytes(lzma.compress(original.replace(b": ", b":")))
+    with pytest.raises(ValueError, match="Pretraining dataset changed"):
+        module._read_dataset(tmp_path)

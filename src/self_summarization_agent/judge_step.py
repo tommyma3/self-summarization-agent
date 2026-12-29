@@ -2,11 +2,11 @@ from __future__ import annotations
 
 import argparse
 from dataclasses import replace
-import json
 import os
 from pathlib import Path
 from typing import Any
 
+from self_summarization_agent.jsonl_io import load_rollout_rows as _load_rollout_rows
 from self_summarization_agent.checkpoints import checkpoint_id_from_path
 from self_summarization_agent.config import load_train_config, parse_cli_overrides
 from self_summarization_agent.dataset import QueryExample, load_query_examples, split_train_eval_examples
@@ -21,23 +21,6 @@ from self_summarization_agent.rewards import (
     trainable_turn_ids_from_records,
 )
 from self_summarization_agent.trajectory import extract_trainable_samples
-
-
-def _load_rollout_rows(path: str | Path) -> list[dict[str, Any]]:
-    rows: list[dict[str, Any]] = []
-    with Path(path).open("r", encoding="utf-8") as handle:
-        for line_number, line in enumerate(handle, start=1):
-            stripped = line.strip()
-            if not stripped:
-                continue
-            try:
-                row = json.loads(stripped)
-            except json.JSONDecodeError as exc:
-                raise ValueError(f"Invalid rollout JSON on line {line_number}: {exc}") from exc
-            if not isinstance(row, dict):
-                raise ValueError(f"Rollout row {line_number} must be a JSON object")
-            rows.append(row)
-    return rows
 
 
 def _load_examples_by_query_id(config, *, split: str) -> dict[str, QueryExample]:

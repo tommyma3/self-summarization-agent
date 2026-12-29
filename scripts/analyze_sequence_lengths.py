@@ -8,6 +8,8 @@ import statistics
 from pathlib import Path
 from typing import Any
 
+from self_summarization_agent.jsonl_io import open_jsonl
+
 
 def parse_args() -> argparse.Namespace:
     parser = argparse.ArgumentParser(
@@ -53,7 +55,7 @@ def extract_lengths(jsonl_path: Path) -> list[dict[str, int]]:
     Each returned dict has keys: *total*, *prompt*, *completion*.
     """
     records: list[dict[str, int]] = []
-    with jsonl_path.open("r", encoding="utf-8") as handle:
+    with open_jsonl(jsonl_path) as handle:
         for line_num, line in enumerate(handle, start=1):
             stripped = line.strip()
             if not stripped:

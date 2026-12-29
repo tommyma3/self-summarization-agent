@@ -7,6 +7,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from self_summarization_agent.jsonl_io import append_jsonl as append_jsonl
 from self_summarization_agent.models import RuntimeResult
 from self_summarization_agent.rewards import BINARY_REWARD
 from self_summarization_agent.runtime import EpisodeRuntime
@@ -36,12 +37,6 @@ def iter_batches(items: list[Any], batch_size: int):
 def write_json(path: str | Path, payload: Any) -> None:
     with Path(path).open("w", encoding="utf-8") as handle:
         json.dump(payload, handle, indent=2, ensure_ascii=False)
-
-
-def append_jsonl(path: str | Path, payload: Any) -> None:
-    with Path(path).open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(payload, ensure_ascii=False))
-        handle.write("\n")
 
 
 def serialize_runtime_result(

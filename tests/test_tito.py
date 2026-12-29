@@ -1589,3 +1589,51 @@ def test_overlap_close_aborts_generation_and_discards_inflight_search():
     assert aborted.is_set() and ended.is_set()
     assert list(pending) == ["2"]  # No fourth admission while the search occupied its slot.
     assert "search_queries" not in agent.collection_metrics
+
+
+def test_compressed_rollouts_resume_and_train_with_exact_evidence(tmp_path):
+    from types import SimpleNamespace
+
+    from self_summarization_agent.collection_contract import (
+        collection_profile_id, saved_collection_profile, validate_artifact_lineage,
+    )
+    from self_summarization_agent.jsonl_io import append_jsonl
+    from self_summarization_agent.launcher_utils import serialize_runtime_result
+    from self_summarization_agent.rollout_collection import _load_completed_rollout_keys
+    from self_summarization_agent.token_stream import TITO_CONTRACT
+    from self_summarization_agent.train_step import _load_rollout_rows, samples_from_rollout_rows
+
+    config = SimpleNamespace(model=SimpleNamespace(chat_template_path=INITIAL_TEMPLATE_PATH, enable_thinking=True),
+                             rollout=SimpleNamespace(backend="vllm_offline"))
+    profile = collection_profile_id(config, tmp_path)
+    path = tmp_path / "iteration-00001.jsonl.xz"
+    rows = []
+    for index, (outputs, threshold) in enumerate([
+        ([SEARCH, FINISH], 15000),
+        ([SEARCH, SUMMARY, SEARCH, SUMMARY, FINISH], 1),
+        ([SEARCH, "</think><summary>unfinished<|im_end|>"], 1),
+    ]):
+        result = runtime(TokenModel(outputs), context_threshold_tokens=threshold).run("q", "question 🐈")
+        for record in result.trajectory_records:
+            record["training_cache"] = build_rollout_native_training_cache(record["collection_tokens"])
+        row = serialize_runtime_result(result, query_text="question 🐈")
+        row.update(policy_checkpoint_id="actor", rollout_index=index,
+                   collection_profile_id=profile, collection_contract=TITO_CONTRACT)
+        rows.append(row)
+        prefix = path.read_bytes() if path.exists() else b""
+        append_jsonl(path, row)
+        assert path.read_bytes().startswith(prefix)
+        assert _load_completed_rollout_keys(
+            path, checkpoint_id="actor", expected_keys={("q", i) for i in range(3)},
+            require_exact_token_ids=True, expected_collection_profile_id=profile,
+        ) == {("q", i) for i in range(index + 1)}
+
+    assert saved_collection_profile(path) == profile
+    validate_artifact_lineage([path], config=config, checkpoint=tmp_path)
+    restored = _load_rollout_rows(path)
+    assert restored == json.loads(json.dumps(rows))
+    assert [len(row["trajectory_records"]) for row in restored] == [1, 3, 1]
+    assert restored[-1]["trajectory_records"][0]["termination_kind"] == "malformed"
+    assert path.stat().st_size < len(json.dumps(rows).encode()) // 2
+    assert samples_from_rollout_rows(restored, expected_checkpoint_id="actor") == samples_from_rollout_rows(
+        rows, expected_checkpoint_id="actor")

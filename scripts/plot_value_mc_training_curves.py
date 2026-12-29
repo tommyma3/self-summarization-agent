@@ -17,6 +17,8 @@ import re
 import sys
 from pathlib import Path
 
+from self_summarization_agent.jsonl_io import open_jsonl
+
 import matplotlib
 
 matplotlib.use("Agg")
@@ -86,7 +88,7 @@ _OUTCOME_RE = re.compile(rb'"outcome":\s*"([^"]+)"')
 
 def _outcomes(path: Path):
     """Yield judge outcomes; regex fast path, JSON fallback for ambiguous lines."""
-    with path.open("rb") as handle:
+    with open_jsonl(path, binary=True) as handle:
         for line in handle:
             if not line.strip():
                 continue
@@ -104,7 +106,9 @@ def load_train_rollout_stats(rollouts_dir: Path) -> dict[int, dict]:
     so the stats are keyed by checkpoint iteration (filename number minus one).
     """
     stats = {}
-    for path in sorted(rollouts_dir.glob("iteration-*.judged.jsonl")):
+    for path in sorted(rollouts_dir.glob("iteration-*.judged.jsonl*")):
+        if not path.name.endswith((".jsonl", ".jsonl.xz")):
+            continue
         checkpoint = int(path.stem.split("-")[1].split(".")[0]) - 1
         total = correct = malformed = 0
         for outcome in _outcomes(path):

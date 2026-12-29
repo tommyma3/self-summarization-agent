@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+import errno
 import math
+import os
 import shutil
 import time
 from pathlib import Path
@@ -766,6 +768,17 @@ class VerlFSDPWorkerGroup:
         self.worker_group.save_checkpoint(path, None, 0, None)
 
 
+def _link_checkpoint_file(source: Path, target: Path) -> None:
+    # Both names belong to the same immutable checkpoint. Keep the verl layout
+    # and the vLLM root export without allocating a second copy of the weights.
+    try:
+        os.link(source, target)
+    except OSError as exc:
+        if exc.errno not in {errno.EXDEV, errno.EPERM, errno.EOPNOTSUPP, errno.EMLINK}:
+            raise
+        shutil.copy2(source, target)
+
+
 def _promote_huggingface_checkpoint(output_path: Path) -> None:
     hf_path = output_path / "huggingface"
     if not hf_path.is_dir():
@@ -775,9 +788,9 @@ def _promote_huggingface_checkpoint(output_path: Path) -> None:
         if target.exists():
             continue
         if child.is_dir():
-            shutil.copytree(child, target)
+            shutil.copytree(child, target, copy_function=_link_checkpoint_file)
         else:
-            shutil.copy2(child, target)
+            _link_checkpoint_file(child, target)
 
 
 @dataclass(slots=True)
