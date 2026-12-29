@@ -4,6 +4,7 @@ from __future__ import annotations
 import asyncio
 from dataclasses import dataclass, replace
 from functools import partial
+import time
 from typing import Any, Callable
 
 from self_summarization_agent.models import Message
@@ -93,8 +94,8 @@ class SweSmithRuntime(EpisodeRuntime):
 
     def __post_init__(self):
         super().__post_init__()
-        if self.native_parser is None or getattr(self.model, "completion_driven", False):
-            raise ValueError("SWE-Smith requires batched native token-in/token-out generation")
+        if self.native_parser is None:
+            raise ValueError("SWE-Smith requires native token-in/token-out generation")
 
     @property
     def _action_tools(self):
@@ -137,14 +138,104 @@ class SweSmithRuntime(EpisodeRuntime):
             if isinstance(result, BaseException):
                 raise result
 
+    async def _reset(self, active):
+        env = self.backend.create_env()
+        self._envs[id(active)] = env
+        active.tool_call_counts = {"bash": 0, "str_replace_editor": 0}
+        await env.reset(task_id=active.state.query_id)
+
+    async def _run_episode(self, active, generate):
+        # One coroutine owns the sandbox and ledger for the entire episode.
+        # Its only outstanding operation is a reset, generation, tool or grade.
+        await self._reset(active)
+        while active.result is None:
+            prompt = self._next_prompt(active)
+            if prompt is None:
+                break
+            count = self._prompt_token_count(active, prompt)
+            result = await generate(self._commit_token_input(active, prompt))
+            action = self._route_generation(active, prompt, count, self._generated_output(result))
+            if action is not None:
+                await self._step(action)
+                active.pending_summary = self._tool_round_boundary(active)
+        await self._grade(active)
+        return active.result
+
+    def _run_completion_driven(self, episodes, max_active):
+        stream = self._stream_episodes(episodes, max_active)
+        try:
+            while (batch := self._runner.run(anext(stream, None))) is not None:
+                yield batch
+        finally:
+            self._runner.run(stream.aclose())
+
+    async def _stream_episodes(self, episodes, max_active):
+        inputs = iter(enumerate(episodes))
+        pending = {}
+        tasks = {}
+        wake = asyncio.Event()
+        serial = peak = 0
+        generation_wait = sandbox_wait = 0.0
+
+        def generate(request):
+            nonlocal serial, peak
+            request_id = str(serial)
+            serial += 1
+            self.model.submit_token_request(request_id, request)
+            pending[request_id] = asyncio.get_running_loop().create_future()
+            peak = max(peak, len(pending))
+            wake.set()
+            return pending[request_id]
+
+        try:
+            while True:
+                while len(tasks) < max_active:
+                    item = next(inputs, None)
+                    if item is None:
+                        break
+                    index, episode = item
+                    active = self._new_active_episode(*episode)
+                    task = asyncio.create_task(self._run_episode(active, generate))
+                    task.add_done_callback(lambda _: wake.set())
+                    tasks[task] = index
+                if not tasks:
+                    return
+
+                # Run sandbox I/O between engine steps. When all slots are
+                # waiting on sandboxes, sleep until a submission or termination.
+                await asyncio.sleep(0)
+                finished = [(tasks.pop(task), task.result()) for task in list(tasks) if task.done()]
+                if finished:
+                    yield finished
+                    continue
+                started = time.monotonic()
+                if not pending:
+                    wake.clear()
+                    await wake.wait()
+                    sandbox_wait += time.monotonic() - started
+                    continue
+                poll = len(pending) < len(tasks)
+                completions = self.model.completed_token_requests(poll=poll)
+                generation_wait += time.monotonic() - started
+                if not completions and not poll:
+                    raise RuntimeError("No completions for outstanding SWE-Smith requests")
+                for request_id, result in completions:
+                    if request_id not in pending:
+                        raise RuntimeError("Unexpected SWE-Smith generation request ID")
+                    pending.pop(request_id).set_result(result)
+        finally:
+            self.collection_metrics.update(generation_requests=serial, peak_inflight_requests=peak,
+                                           generation_wait_seconds=generation_wait,
+                                           sandbox_only_wait_seconds=sandbox_wait)
+            for task in tasks:
+                task.cancel()
+            try:
+                self.model.abort_token_requests()
+            finally:
+                await asyncio.gather(*tasks, return_exceptions=True)
+
     def _advance_active_episodes(self, active_episodes):
-        resets = []
-        for active in active_episodes:
-            if id(active) not in self._envs:
-                env = self.backend.create_env()
-                self._envs[id(active)] = env
-                active.tool_call_counts = {"bash": 0, "str_replace_editor": 0}
-                resets.append(env.reset(task_id=active.state.query_id))
+        resets = [self._reset(active) for active in active_episodes if id(active) not in self._envs]
         if resets:
             self._runner.run(_batch(resets))
         super()._advance_active_episodes(active_episodes)
@@ -153,24 +244,22 @@ class SweSmithRuntime(EpisodeRuntime):
             self._runner.run(_batch(self._grade(active) for active in finished))
 
     def _execute_pending_tool_actions(self, actions):
-        if not actions:
-            return
-        replies = self._runner.run(_batch(
-            self._envs[id(action.active)].step(_action(action.calls[0])) for action in actions
-        ))
-        for action, (observations, reward, done, info) in zip(actions, replies, strict=True):
-            active, call = action.active, action.calls[0]
-            if (len(observations) != 1 or observations[0]["role"] != "tool"
-                    or observations[0]["tool_call_id"] != call.id):
-                raise RuntimeError("Mismatched SWE-Smith observation")
-            active.tool_call_counts[call.name] += 1
-            self._apply_tool_results(action, [observations[0]["content"]])
-            if done:
-                # The environment grades the last permitted edit before returning.
-                self._finalize_trajectory(active, active.state.messages, termination_kind="overlong",
-                                          prompt=self._build_runtime_prompt(active.state))
-                active.result = self._terminal_result(active, status="overlong", outcome="overlong")
-                self._record_grade(active.result, reward, info)
+        self._runner.run(_batch(self._step(action) for action in actions))
+
+    async def _step(self, action):
+        active, call = action.active, action.calls[0]
+        observations, reward, done, info = await self._envs[id(active)].step(_action(call))
+        if (len(observations) != 1 or observations[0]["role"] != "tool"
+                or observations[0]["tool_call_id"] != call.id):
+            raise RuntimeError("Mismatched SWE-Smith observation")
+        active.tool_call_counts[call.name] += 1
+        self._apply_tool_results(action, [observations[0]["content"]])
+        if done:
+            # The environment grades the last permitted edit before returning.
+            self._finalize_trajectory(active, active.state.messages, termination_kind="overlong",
+                                      prompt=self._build_runtime_prompt(active.state))
+            active.result = self._terminal_result(active, status="overlong", outcome="overlong")
+            self._record_grade(active.result, reward, info)
 
     async def _grade(self, active):
         env = self._envs[id(active)]

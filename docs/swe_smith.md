@@ -4,8 +4,9 @@
 [RECAP SWE-Smith environment](https://github.com/eth-medical-ai-lab/recap/tree/a7bd9c05d2c0f822427e11daf8347ad9f01980d4/agent_system/envs/swe_agent)
 with this repository's offline vLLM collector and GRPO trainer. It uses the
 same 300 tasks selected by RECAP from the [SWE-Smith training split](https://huggingface.co/datasets/SWE-bench/SWE-smith).
-Each iteration samples eight tasks and generates eight independent solutions per task.
-The preset uses the local Qwen3.5-9B checkpoint and four GPUs for training.
+Each iteration samples 16 tasks and generates 8 independent solutions per task, for 128 rollouts total.
+The preset uses the local Qwen3.5-9B checkpoint and four 80 GB A100s for
+inference, cache scoring and training. These phases run in sequence.
 
 ## Prepare the tasks
 
@@ -50,6 +51,63 @@ python artifacts/recap/scripts/swe_agent/train/build_e2b_templates.py \
 
 The builder records progress in the ledger. Set `rollout.max_concurrent_episodes`
 to fit the account's live sandbox limit. The default is eight.
+
+## Four-GPU performance
+
+During inference, one vLLM engine splits Qwen across GPUs 0–3. Each episode
+can submit its next generation as soon as its own tool returns. A slow reset,
+command or test suite no longer holds up the other episodes. Each slot stays
+occupied through grading and cleanup. The collector writes completed results
+with their original task and rollout indices. Sampling order and generated
+solutions can change when GPU layout or scheduling changes.
+
+Check the `streaming_collection_complete` log entry. Divide `generated_tokens`
+by `elapsed_seconds` for collection throughput. `peak_inflight_requests`
+counts simultaneous model requests. `sandbox_only_wait_seconds` measures
+time waiting for sandboxes with no generation in flight. If that wait is high
+and the worker or E2B account has capacity, try
+`--set rollout.max_concurrent_episodes=16` and compare throughput and grader
+timeouts. More slots can increase concurrent sandbox charges. This setting
+leaves the number of tasks and attempts per task unchanged.
+
+After vLLM exits, the four cache workers divide rescoring by the token counts
+of intervals missing valid full-vocabulary probabilities. Grammar-constrained
+summaries still require rescoring with the behavior checkpoint.
+
+The GRPO actor uses four-way Ulysses sequence parallelism and keeps parameter
+and optimizer shards on the GPUs. Each Qwen3.5 recurrent layer exchanges
+projected tokens so each GPU runs a quarter of the heads over the whole
+interval. The GPUs exchange the results back before the output projection.
+Convolution and recurrent state reset at every interval boundary. Layers
+reuse the validated boundaries within a single packed forward and its
+checkpoint recomputation.
+
+To check memory on a different machine, run the isolated capacity probe
+with a fresh output path. It uses a synthetic fully trainable interval and
+does not write a checkpoint.
+
+```bash
+python scripts/benchmark_actor_sequence.py --config configs/train/swe_smith.yaml \
+  --length 65536 --repeats 3 --output artifacts/perf/swe-capacity.json
+```
+
+For a realistic comparison, replay cached training rows with the checkpoint
+that collected them. Use complete groups of eight attempts. Both plain JSONL
+and compressed JSONL with an `.xz` suffix work. Repeats update the in-memory
+actor. Compare corresponding updates and report cold startup separately.
+
+```bash
+python scripts/benchmark_actor_sequence.py --config configs/train/swe_smith.yaml \
+  --rollouts "$CACHED_ROWS" --checkpoint "$BEHAVIOR_CHECKPOINT" \
+  --repeats 4 --output artifacts/perf/swe-replay.json
+```
+
+For less GPU memory, try `--set training.verl.fsdp.param_offload=true` and
+`--set training.verl.fsdp.optimizer_offload=true`. Keep the per-rank token
+budget at 16,384 for four ranks. To compare with the original recurrent
+calculation, pass `--set training.verl.fsdp.shard_recurrent_heads=false`.
+For the previous rollout schedule use `--set rollout.completion_driven=false`
+with `--set 'rollout.gpu_ids=[0,1]' --set rollout.tensor_parallel_size=2`.
 
 ## Start training
 

@@ -1,9 +1,8 @@
 """Keep Qwen3.5 recurrent conditioning intact in verl packed/Ulysses batches.
 
 Full attention understands position resets and Ulysses, but the upstream
-GatedDeltaNet convolution/recurrence does not. Reassemble its input with a
-SUM-reducing autograd all-gather and run the original mixer independently on
-each overlapping interval's causal prefix through this rank's last output.
+GatedDeltaNet convolution/recurrence does not. Either exchange heads for
+tokens across ranks or run the original mixer on overlapping causal prefixes.
 No tokens, masks, rollout probabilities, or checkpoint parameters are changed.
 """
 from contextlib import nullcontext
@@ -13,7 +12,7 @@ from functools import wraps
 
 import torch
 import torch.distributed as dist
-from torch.distributed.nn.functional import all_gather
+from torch.distributed.nn.functional import all_gather, all_to_all_single
 
 
 _NO_DECODER = object()
@@ -54,8 +53,66 @@ def reset_interval_probe():
     return previous
 
 
+def _sharded_recurrence(module, hidden, boundaries, group, world, rank):
+    """Exchange token shards for complete, independent Qwen3.5 GatedDeltaNet heads.
+
+    The two differentiable exchanges are permutations. Each head sees every
+    token exactly once, and FSDP still reduces ordinary parameter gradients.
+    """
+    if (module.num_k_heads % world or module.num_v_heads % module.num_k_heads
+            or module.conv1d.bias is not None):
+        raise ValueError("Recurrent sharding requires evenly divisible Qwen head groups and bias-free convolution")
+    local_length = hidden.shape[1]
+    kv_ratio = module.num_v_heads // module.num_k_heads
+    heads = module.num_v_heads // world
+    widths = (module.key_dim, module.key_dim, module.value_dim)
+    local_widths = tuple(width // world for width in widths)
+
+    # Pack each destination's Q, K, V and gate projections into one message.
+    qkv = module.in_proj_qkv(hidden).split(widths, dim=-1)
+    fields = (*qkv, module.in_proj_b(hidden), module.in_proj_a(hidden))
+    send = torch.cat([x.reshape(local_length, world, -1).transpose(0, 1) for x in fields], dim=-1)
+    received = all_to_all_single(torch.empty_like(send), send, group=group)
+    mixed, b, a = received.reshape(1, world * local_length, -1).split(
+        (sum(local_widths), heads, heads), dim=-1)
+    weight = torch.cat([w.chunk(world)[rank] for w in module.conv1d.weight.split(widths)])
+    beta = b.sigmoid()
+    decay = -module.A_log.chunk(world)[rank].float().exp()
+    g = decay * torch.nn.functional.softplus(a.float() + module.dt_bias.chunk(world)[rank])
+
+    # Both convolution and recurrence start fresh at each position reset,
+    # including alignment padding. Keep the same kernels as the original layer.
+    pieces = []
+    for start, end in zip(boundaries, boundaries[1:]):
+        x = mixed[:, start:end].contiguous().transpose(1, 2)
+        if module.causal_conv1d_fn is None:
+            x = torch.nn.functional.conv1d(x, weight, padding=module.conv_kernel_size - 1,
+                                           groups=weight.size(0))
+            x = torch.nn.functional.silu(x[:, :, :end - start])
+        else:
+            x = module.causal_conv1d_fn(x=x, weight=weight.squeeze(1), bias=None,
+                                        activation=module.activation, seq_idx=None)
+        q, k, v = x.transpose(1, 2).split(local_widths, dim=-1)
+        q = q.unflatten(-1, (-1, module.head_k_dim)).repeat_interleave(kv_ratio, dim=2)
+        k = k.unflatten(-1, (-1, module.head_k_dim)).repeat_interleave(kv_ratio, dim=2)
+        v = v.unflatten(-1, (heads, module.head_v_dim))
+        output, _ = module.chunk_gated_delta_rule(
+            q, k, v, g=g[:, start:end], beta=beta[:, start:end], initial_state=None,
+            output_final_state=False, use_qk_l2norm_in_kernel=True,
+        )
+        pieces.append(output)
+
+    # Restore the local token shard before the token-wise gate and projection.
+    send = torch.cat(pieces, dim=1).reshape(world, local_length, -1)
+    received = all_to_all_single(torch.empty_like(send), send, group=group)
+    values = received.transpose(0, 1).reshape(-1, module.head_v_dim)
+    z = module.in_proj_z(hidden).reshape_as(values)
+    return module.out_proj(module.norm(values, z).reshape(1, local_length, module.value_dim))
+
+
 def interval_linear_attention(original, module, hidden_states, position_ids, *,
-                              cache_params=None, attention_mask=None, group=None, layout=None):
+                              cache_params=None, attention_mask=None, group=None, layout=None,
+                              shard_recurrent_heads=False):
     """Apply a recurrent mixer to independent intervals, preserving SP gradients."""
     world = dist.get_world_size(group) if group is not None else 1
     if world == 1 and (attention_mask is not None or hidden_states.shape[0] != 1):
@@ -78,6 +135,14 @@ def interval_linear_attention(original, module, hidden_states, position_ids, *,
             layout.boundaries = boundaries
         if _probe is not None:
             _probe["layout_builds"] += 1
+    if world > 1 and shard_recurrent_heads:
+        if _probe is not None:
+            # Equivalent full-width tokens for comparison with prefix replay.
+            _probe["mixer_tokens"] += local_length
+            _probe["local_tokens"] += local_length
+            _probe["mixer_calls"] += len(boundaries) - 1
+        with _trace("interval.sharded_recurrence"):
+            return _sharded_recurrence(module, hidden_states, boundaries, group, world, rank)
     if world > 1:
         # Unlike verl's final-logit Gather (slice-only backward), inputs here
         # influence OTHER ranks' outputs through recurrent state. Backward must
@@ -104,7 +169,7 @@ def interval_linear_attention(original, module, hidden_states, position_ids, *,
     return torch.cat(pieces, dim=1)
 
 
-def _patch_pair(decoder_class, mixer_class):
+def _patch_pair(decoder_class, mixer_class, *, shard_recurrent_heads=False):
     if getattr(decoder_class.forward, "_interval_safe", False):
         return
     decoder_forward = decoder_class.forward
@@ -131,6 +196,7 @@ def _patch_pair(decoder_class, mixer_class):
         from verl.utils.ulysses import get_ulysses_sequence_parallel_group
         positions, layout = positions
         return interval_linear_attention(mixer_forward, self, hidden_states, positions, layout=layout,
+                                         shard_recurrent_heads=shard_recurrent_heads,
                                          cache_params=cache_params, attention_mask=attention_mask,
                                          group=get_ulysses_sequence_parallel_group())
 
@@ -152,11 +218,11 @@ def _patch_text_forward(text_class):
     text_class.forward = forward
 
 
-def install_qwen_interval_attention(*, reuse_boundaries=False):
+def install_qwen_interval_attention(*, reuse_boundaries=False, shard_recurrent_heads=False):
     """Install once per training worker, before FSDP wrapping/checkpointing."""
     from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5DecoderLayer, Qwen3_5GatedDeltaNet
     from transformers.models.qwen3_5_moe.modeling_qwen3_5_moe import Qwen3_5MoeDecoderLayer, Qwen3_5MoeGatedDeltaNet
-    _patch_pair(Qwen3_5DecoderLayer, Qwen3_5GatedDeltaNet)
+    _patch_pair(Qwen3_5DecoderLayer, Qwen3_5GatedDeltaNet, shard_recurrent_heads=shard_recurrent_heads)
     _patch_pair(Qwen3_5MoeDecoderLayer, Qwen3_5MoeGatedDeltaNet)
     if reuse_boundaries:
         from transformers.models.qwen3_5.modeling_qwen3_5 import Qwen3_5TextModel

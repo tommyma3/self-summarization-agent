@@ -289,10 +289,12 @@ class VerlFSDPConfig:
     sparse_policy_head: bool = False
     zero_advantage_forward_only: bool = False
     reuse_interval_boundaries: bool = False
+    shard_recurrent_heads: bool = False
 
     def __post_init__(self):
-        if type(self.reuse_interval_boundaries) is not bool:
-            raise ValueError("training.verl.fsdp.reuse_interval_boundaries must be boolean")
+        for name in ("reuse_interval_boundaries", "shard_recurrent_heads"):
+            if type(getattr(self, name)) is not bool:
+                raise ValueError(f"training.verl.fsdp.{name} must be boolean")
 
 
 @dataclass(slots=True)
@@ -586,8 +588,8 @@ class TrainConfig:
                 raise ValueError("Disable BrowseComp tools and retrieval workers for SWE-Smith")
             if self.judge.enabled or self.rollout.overlap_judge or self.benchmark.reward_profile != BINARY_REWARD:
                 raise ValueError("SWE-Smith uses binary test rewards with judge.enabled and overlap_judge false")
-            if self.rollout.completion_driven:
-                raise ValueError("SWE-Smith requires batched collection (completion_driven=false)")
+            if self.rollout.overlap_retrieval:
+                raise ValueError("SWE-Smith uses sandbox tools and does not support overlap_retrieval")
             if self.runtime.max_compactions is None or self.runtime.force_answer_at_compaction_limit:
                 raise ValueError("SWE-Smith requires a compaction limit and grades the patch directly at the limit")
         if self.rollout.browsecomp_native_tools and (

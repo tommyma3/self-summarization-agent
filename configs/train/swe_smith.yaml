@@ -12,7 +12,7 @@ dataset:
   swe_smith_path: artifacts/swe_smith/tasks/train.jsonl
 
 collection:
-  train_task_count: 8
+  train_task_count: 16
 
 model:
   model_path: /124090467/Qwen/Qwen3.5-9B
@@ -26,8 +26,11 @@ model:
 
 rollout:
   backend: vllm_offline
-  gpu_ids: [0, 1]
-  tensor_parallel_size: 2
+  gpu_ids: [0, 1, 2, 3]
+  tensor_parallel_size: 4
+  completion_driven: true
+  completion_window_ms: 0
+  balance_cache_misses: true
   max_model_len: 65536
   max_concurrent_episodes: 8
   cache_gpu_ids: [0, 1, 2, 3]
@@ -65,6 +68,8 @@ training:
       excludes: ["pyproject.toml", ".python-version", "uv.lock"]
     fsdp:
       sparse_policy_head: true
+      reuse_interval_boundaries: true
+      shard_recurrent_heads: true
       zero_advantage_forward_only: true
       # Four sequence-parallel ranks share a 65,536-token microbatch.
       ppo_max_token_len_per_gpu: 16384
@@ -73,5 +78,5 @@ training:
       use_torch_compile: false
       ulysses_sequence_parallel_size: 4
       forward_prefetch: true
-      param_offload: true
-      optimizer_offload: true
+      param_offload: false
+      optimizer_offload: false

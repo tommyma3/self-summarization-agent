@@ -467,6 +467,7 @@ def build_verl_fsdp_worker_config(model_config: ModelConfig, training_config: Tr
     return {
         # A separate critic supplies fixed advantages to a policy-only actor.
         "reuse_interval_boundaries": fsdp_config.reuse_interval_boundaries,
+        "shard_recurrent_heads": fsdp_config.shard_recurrent_heads,
         "sparse_policy_head": fsdp_config.sparse_policy_head and not training_config.value.shared,
         "zero_advantage_forward_only": fsdp_config.zero_advantage_forward_only and not training_config.value.shared,
         "compaction_value": {

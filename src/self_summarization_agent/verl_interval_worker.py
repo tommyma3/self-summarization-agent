@@ -8,7 +8,10 @@ from self_summarization_agent.qwen_interval_attention import install_qwen_interv
 class IntervalActorRolloutRefWorker(ActorRolloutRefWorker):
     @register(dispatch_mode=Dispatch.ONE_TO_ALL)
     def init_model(self):
-        install_qwen_interval_attention(reuse_boundaries=self.config.get("reuse_interval_boundaries", False))
+        install_qwen_interval_attention(
+            reuse_boundaries=self.config.get("reuse_interval_boundaries", False),
+            shard_recurrent_heads=self.config.get("shard_recurrent_heads", False),
+        )
         super().init_model()
         if self.config.get("sparse_policy_head", False):
             from self_summarization_agent.sparse_policy_head import install_sparse_policy_head

@@ -23,10 +23,10 @@ def replay(args, cfg):
     from self_summarization_agent.train_grpo import group_samples_by_query
     from self_summarization_agent.verl_ray_trainer import VerlRayPolicyTrainer
 
-    if cfg.benchmark.name != "browsecomp" or cfg.training.advantage_estimator not in {
+    if cfg.benchmark.name not in {"browsecomp", "swe_smith"} or cfg.training.advantage_estimator not in {
         "group_relative", "hierarchical_gae_value"
     } or cfg.training.segment_correction_rms_ratio:
-        raise ValueError("Replay supports BrowseComp GRPO and hierarchical GAE")
+        raise ValueError("Replay supports GRPO and hierarchical GAE")
     checkpoint = args.checkpoint.resolve(strict=True)
     behavior = checkpoint_id_from_path(checkpoint)
     rows = _load_rollout_rows(args.rollouts)

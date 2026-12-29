@@ -1,3 +1,4 @@
+import asyncio
 import json
 import re
 from pathlib import Path
@@ -36,9 +37,15 @@ def config(tmp_path):
 
 
 def test_preset_and_dataset(config):
+    assert config.rollout.gpu_ids == config.training.gpu_ids == config.rollout.cache_gpu_ids == [0, 1, 2, 3]
+    assert config.rollout.completion_driven and config.rollout.tensor_parallel_size == 4
+    assert config.rollout.balance_cache_misses and config.training.verl.fsdp.reuse_interval_boundaries
+    with pytest.raises(ValueError, match="overlap_retrieval"):
+        load_train_config(CONFIG, {"rollout.overlap_retrieval": True})
     assert config.runtime.context_threshold_tokens == 32768
     assert config.runtime.max_context_tokens == config.rollout.max_model_len == config.training.max_sequence_length == 65536
     fsdp = config.training.verl.fsdp
+    assert fsdp.shard_recurrent_heads and not fsdp.param_offload and not fsdp.optimizer_offload
     for budget in (fsdp.ppo_max_token_len_per_gpu, fsdp.log_prob_max_token_len_per_gpu):
         assert budget * fsdp.ulysses_sequence_parallel_size == config.training.max_sequence_length
     assert config.runtime.max_summary_tokens == 8192 and config.runtime.max_compactions == 3
@@ -191,6 +198,119 @@ def test_failed_generation_closes_all_sandboxes(config, backend):
     with pytest.raises(ValueError, match="Batch generator"):
         build_runtime(model, adapter, config.runtime).run_many([("a", "issue"), ("b", "issue")])
     assert len(envs) == 2 and all(env.closed for env in envs)
+
+
+class StreamingModel(TokenModel):
+    completion_driven = True
+
+    def __init__(self, outputs):
+        super().__init__(outputs, native=True)
+        self.pending = {}
+        self.aborted = None
+
+    def submit_token_request(self, request_id, request):
+        self.pending[request_id], = self.generate_token_batch([request])
+
+    def completed_token_requests(self, *, poll=False):
+        # Return one at a time in reverse submission order.
+        return [self.pending.popitem()]
+
+    def abort_token_requests(self):
+        self.aborted = len(self.pending)
+        self.pending.clear()
+
+
+@pytest.mark.parametrize("outputs", [
+    [EDIT, FINISH],
+    [EDIT, SUMMARY, BASH, SUMMARY, FINISH],
+    [EDIT, "</think><summary>missing end<|im_end|>"],
+    [EDIT, "</think><summary></summary><|im_end|>"],
+    [EDIT, "</think><summary>" + "x" * 8193 + "</summary><|im_end|>"],
+])
+def test_streaming_preserves_batched_evidence(config, backend, outputs):
+    adapter, envs = backend
+    if outputs[1] != FINISH:
+        config.runtime.context_threshold_tokens = 1
+    batched = TokenModel(outputs, native=True)
+    streamed = StreamingModel(outputs)
+    expected = build_runtime(batched, adapter, config.runtime).run("task", "issue")
+    actual = build_runtime(streamed, adapter, config.runtime).run("task", "issue")
+    assert streamed.requests == batched.requests
+    assert actual.trajectory_records == expected.trajectory_records
+    assert actual.turn_rewards == expected.turn_rewards
+    assert actual.verification == expected.verification
+    assert actual.status == expected.status
+    assert streamed.aborted == 0 and all(env.closed for env in envs)
+
+
+@pytest.mark.parametrize("delay", ["reset", "step", "truncate"])
+def test_streaming_refills_while_sandbox_busy(config, backend, monkeypatch, delay):
+    adapter, envs = backend
+    adapter.max_concurrency = 2
+    release = asyncio.Event()
+    original = getattr(FakeEnv, delay)
+
+    async def delayed(self, *args, **kwargs):
+        if len(envs) >= 2 and self is envs[1]:
+            await asyncio.wait_for(release.wait(), timeout=5)
+        return await original(self, *args, **kwargs)
+
+    monkeypatch.setattr(FakeEnv, delay, delayed)
+    outputs = [FINISH, FINISH, EDIT, FINISH] if delay == "reset" else [FINISH, EDIT, FINISH, FINISH]
+    model = StreamingModel(outputs)
+    runtime = build_runtime(model, adapter, config.runtime)
+    stream = runtime.run_many_stream([("same", "issue")] * 3, max_active_episodes=3)
+    (first, result), = next(stream)
+    assert first == 0 and not result.verification["resolved"]
+    assert len(envs) == 2 and envs[0].closed and not envs[1].closed
+    (third, result), = next(stream)
+    assert third == 2 and len(envs) == 3 and envs[2].closed
+    release.set()
+    (second, result), = next(stream)
+    assert second == 1 and result.verification["resolved"]
+    assert list(stream) == [] and all(env.closed for env in envs)
+
+
+def test_streaming_cancels_tools_and_aborts_requests_on_error(config, backend, monkeypatch):
+    adapter, envs = backend
+    cancelled = []
+
+    async def step(self, action):
+        if self.task_id == "error":
+            raise ConnectionError("sandbox failure")
+        try:
+            await asyncio.Event().wait()
+        finally:
+            cancelled.append(self.task_id)
+
+    monkeypatch.setattr(FakeEnv, "step", step)
+    model = StreamingModel([FINISH, BASH, BASH])
+    runtime = build_runtime(model, adapter, config.runtime)
+    with pytest.raises(ConnectionError, match="sandbox failure"):
+        runtime.run_many([("pending", "a"), ("error", "b"), ("slow", "c")])
+    assert cancelled == ["slow"] and model.aborted == 1
+    assert all(env.closed for env in envs)
+
+
+def test_streaming_early_close_releases_remaining_slots(config, backend):
+    adapter, envs = backend
+    model = StreamingModel([BASH, FINISH])
+    runtime = build_runtime(model, adapter, config.runtime)
+    stream = runtime.run_many_stream([("a", "one"), ("b", "two"), ("c", "three")], max_active_episodes=2)
+    (index, _), = next(stream)
+    assert index == 1
+    stream.close()
+    assert model.aborted == 1 and len(envs) == 2 and all(env.closed for env in envs)
+    assert runtime.collection_metrics["peak_inflight_requests"] == 2
+
+
+def test_streaming_rejects_duplicate_completion(config, backend):
+    adapter, envs = backend
+    model = StreamingModel([FINISH])
+    model.completed_token_requests = lambda **kwargs: [model.pending.popitem()] * 2
+    with pytest.raises(RuntimeError, match="request ID"):
+        build_runtime(model, adapter, config.runtime).run("task", "issue")
+    assert envs[0].closed and not envs[0].calls
 
 
 def test_recap_environment_with_stubbed_e2b(config, monkeypatch):
