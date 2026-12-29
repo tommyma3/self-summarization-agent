@@ -60,6 +60,8 @@ def serialize_runtime_result(
         "token_usage": dict(result.token_usage),
         "judge": judge,
     }
+    if result.verification is not None:
+        payload["verification"] = result.verification
     if include_rewards:
         payload["reward_profile"] = reward_profile
         payload["turn_rewards"] = dict(result.turn_rewards)
@@ -74,7 +76,10 @@ def build_runtime(
     token_counter = getattr(generator, "count_tokens", None)
     if token_counter is None:
         token_counter = lambda text: len(text.split())
-    return EpisodeRuntime(
+    from self_summarization_agent.swe_smith import SweSmithBackend, SweSmithRuntime
+
+    runtime_type = SweSmithRuntime if isinstance(backend, SweSmithBackend) else EpisodeRuntime
+    return runtime_type(
         model=generator,
         backend=backend,
         context_threshold_tokens=runtime_config.context_threshold_tokens,

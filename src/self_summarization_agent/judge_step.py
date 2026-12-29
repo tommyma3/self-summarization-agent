@@ -133,16 +133,37 @@ def apply_decision_to_rollout_row(
     return judged_row
 
 
+def _apply_swe_smith_verification(row, examples):
+    # Malformed turns retain their status for policy masking. Test success
+    # still rewards earlier actions and intervals in the same rollout.
+    verification = row.get("verification")
+    task_id = row["query_id"]
+    if (not isinstance(verification, dict) or verification.get("benchmark") != "swe_smith"
+            or verification.get("instance_id") != task_id or type(verification.get("resolved")) is not bool
+            or task_id not in examples or examples[task_id].query != row.get("query")):
+        raise ValueError(f"Missing or mismatched SWE-Smith verification for {task_id}")
+    records = row["trajectory_records"]
+    outcome = "correct_answer" if verification["resolved"] else "wrong_answer"
+    rewards = apply_terminal_reward(outcome, trainable_turn_ids=trainable_turn_ids_from_records(records))
+    samples = extract_trainable_samples(records, rewards, rollout_id=f"{task_id}:{row['rollout_index']}")
+    return dict(row, reward_profile=BINARY_REWARD, turn_rewards=rewards, trainable_sample_count=len(samples),
+                judge=dict(outcome=outcome, judge_prompt=None, judge_response=None,
+                           parse_error=False, rollout_index=row["rollout_index"]))
+
+
 def judge_rollout_rows(
     rows: list[dict[str, Any]],
     *,
-    judge: RewardJudge,
+    judge: RewardJudge | None,
     examples_by_query_id: dict[str, QueryExample],
     expected_checkpoint_id: str | None = None,
     reward_profile=BINARY_REWARD,
 ) -> list[dict[str, Any]]:
     for index, row in enumerate(rows, start=1):
         _validate_raw_row(row, index=index, expected_checkpoint_id=expected_checkpoint_id)
+
+    if judge is None:
+        return [_apply_swe_smith_verification(row, examples_by_query_id) for row in rows]
 
     judge_items: list[tuple[QueryExample, str, str]] = []
     judge_row_indices: list[int] = []
@@ -189,7 +210,7 @@ def judge_rollouts(
     rows = _load_rollout_rows(rollout_path)
     examples = examples_by_query_id or _load_examples_by_query_id(config, split=split)
 
-    judge = judge or build_judge(config)
+    judge = None if config.benchmark.name == "swe_smith" else judge or build_judge(config)
     judged_rows = judge_rollout_rows(
         rows,
         judge=judge,

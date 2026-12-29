@@ -46,3 +46,4 @@ class RuntimeResult:
     turn_records: list[dict[str, Any]] = field(default_factory=list)
     trajectory_records: list[dict[str, Any]] = field(default_factory=list)
     token_usage: dict[str, Any] = field(default_factory=dict)
+    verification: dict[str, Any] | None = None

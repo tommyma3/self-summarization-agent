@@ -5,11 +5,12 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "self-summarization-agent"
 version = "0.1.0"
-description = "Token-preserving self-summarization runtime for BrowseComp-Plus"
+description = "Token-preserving self-summarization runtime for BrowseComp-Plus and SWE-Smith"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
   "datasets>=4.0.0",
+  "jsonschema>=4.0",
   "faiss-cpu>=1.13.2",
   "peft>=0.19.1",
   "pyserini>=1.4.0",
@@ -32,6 +33,9 @@ dependencies = [
   "causal-conv1d",
 ]
 
+
+[project.optional-dependencies]
+swe-smith = ["e2b==2.46.4"]
 
 [tool.uv]
 environments = [

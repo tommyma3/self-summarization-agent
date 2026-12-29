@@ -242,6 +242,9 @@ class _InProcessOverlapJudgeClient:
     def finish(self) -> list[dict[str, Any]]:
         return self.drain_available()
 
+    def metrics(self) -> dict:
+        return {}
+
     def close(self) -> None:
         return
 
@@ -495,6 +498,13 @@ def _build_overlap_judge_client(
     )
 
 
+def build_collection_backend(config, worker_url=None):
+    if config.benchmark.name == "swe_smith":
+        from self_summarization_agent.swe_smith import SweSmithBackend
+        return SweSmithBackend.from_config(config)
+    return build_backend(config.experiment.bc_plus_root, config.retrieval, worker_url=worker_url)
+
+
 def _build_rollout_generator(config, checkpoint: Path, *, split: str, collect_engine_metrics=False) -> Any:
     if config.rollout.gpu_ids:
         os.environ["CUDA_VISIBLE_DEVICES"] = ",".join(str(gpu_id) for gpu_id in config.rollout.gpu_ids)
@@ -529,8 +539,8 @@ def _build_rollout_generator(config, checkpoint: Path, *, split: str, collect_en
     engine_options = {"engine_seed": seed} if seed is not None else {}
     if collect_engine_metrics:
         engine_options["collect_engine_metrics"] = True
-    if config.rollout.browsecomp_native_tools:
-        engine_options["browsecomp_native_tools"] = True
+    if config.rollout.browsecomp_native_tools or config.benchmark.name == "swe_smith":
+        engine_options["native_tools"] = True
     generator = build_generator(
         rollout_model_config,
         sampling_extra=sampling_profile["extra_sampling_params"],
@@ -684,14 +694,12 @@ def collect_rollouts(
     # Build retrieval before narrowing CUDA visibility for the rollout engine. The FAISS backend can
     # load its embedding model on the normal/default device. The overlap judge worker
     # is also started before the parent is restricted to config.rollout.gpu_ids.
-    backend = backend or build_backend(
-        config.experiment.bc_plus_root,
-        config.retrieval,
-        worker_url=retrieval_worker_url,
-    )
+    backend = backend or build_collection_backend(config, retrieval_worker_url)
     owns_overlap_judge_client = False
     if should_overlap_judge:
-        if overlap_judge_client is None:
+        if config.benchmark.name == "swe_smith":
+            overlap_judge_client = _InProcessOverlapJudgeClient(judge=None, checkpoint_id=checkpoint_id)
+        elif overlap_judge_client is None:
             overlap_judge_client = _build_overlap_judge_client(
                 judge=judge,
                 config_path=config_path,
@@ -702,7 +710,7 @@ def collect_rollouts(
             )
             owns_overlap_judge_client = True
     generator = generator or _build_rollout_generator(config, checkpoint, split=split)
-    if judge_inline:
+    if judge_inline and config.benchmark.name != "swe_smith":
         judge = judge or RewardJudge(build_generator(config.model, judge_config=config.judge))
     try:
         with _temporary_sampling_profile(generator, sampling_profile):
@@ -720,7 +728,7 @@ def collect_rollouts(
                     judge_payload = None
                     trainable_sample_count = None
                     include_rewards = False
-                    if judge_inline:
+                    if judge_inline and config.benchmark.name != "swe_smith":
                         judge_payload = apply_judged_rewards(result, example, judge, reward_profile=config.benchmark.reward_profile)
                         include_rewards = True
                         trainable_sample_count = len(
@@ -754,6 +762,8 @@ def collect_rollouts(
                             reward_profile=config.benchmark.reward_profile,
                         ),
                     }
+                    if judge_inline and config.benchmark.name == "swe_smith":
+                        row, = judge_rollout_rows([row], judge=None, examples_by_query_id={example.query_id: example})
                     append_jsonl(rollout_path, row)
                     if overlap_judge_client is not None:
                         overlap_rows.append(row)

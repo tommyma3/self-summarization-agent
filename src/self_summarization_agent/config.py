@@ -34,8 +34,8 @@ class BenchmarkConfig:
     reward_profile: str = BINARY_REWARD
 
     def __post_init__(self) -> None:
-        if self.name != "browsecomp":
-            raise ValueError("benchmark.name must be browsecomp")
+        if self.name not in {"browsecomp", "swe_smith"}:
+            raise ValueError("benchmark.name must be browsecomp or swe_smith")
         reward_bounds(self.reward_profile)
 
 
@@ -50,6 +50,7 @@ class DatasetConfig:
     eval_limit: int = 0
     # BrowseComp train/eval membership is independent of experiment/rollout seeds.
     split_seed: int = 0
+    swe_smith_path: str | None = None
 
     def __post_init__(self) -> None:
         if type(self.split_seed) is not int:
@@ -551,6 +552,10 @@ class RunConfig:
     rollout: RolloutConfig = field(default_factory=RolloutConfig)
     benchmark: BenchmarkConfig = field(default_factory=BenchmarkConfig)
 
+    def __post_init__(self):
+        if self.benchmark.name == "swe_smith" or self.dataset.swe_smith_path:
+            raise ValueError("Use the training collector for SWE-Smith")
+
 
 @dataclass(slots=True)
 class TrainConfig:
@@ -567,6 +572,19 @@ class TrainConfig:
     benchmark: BenchmarkConfig = field(default_factory=BenchmarkConfig)
 
     def __post_init__(self):
+        if (self.benchmark.name == "swe_smith") != bool(self.dataset.swe_smith_path):
+            raise ValueError("benchmark.name=swe_smith requires dataset.swe_smith_path and vice versa")
+        if self.benchmark.name == "swe_smith":
+            if self.rollout.backend not in OFFLINE_VLLM_BACKENDS or not self.rollout.require_exact_token_ids:
+                raise ValueError("SWE-Smith requires exact offline vLLM collection")
+            if self.rollout.browsecomp_native_tools or self.retrieval.persistent_worker:
+                raise ValueError("Disable BrowseComp tools and retrieval workers for SWE-Smith")
+            if self.judge.enabled or self.rollout.overlap_judge or self.benchmark.reward_profile != BINARY_REWARD:
+                raise ValueError("SWE-Smith uses binary test rewards with judge.enabled and overlap_judge false")
+            if self.rollout.completion_driven:
+                raise ValueError("SWE-Smith requires batched collection (completion_driven=false)")
+            if self.runtime.max_compactions is None or self.runtime.force_answer_at_compaction_limit:
+                raise ValueError("SWE-Smith requires a compaction limit and grades the patch directly at the limit")
         if self.rollout.browsecomp_native_tools and (
             self.rollout.backend not in OFFLINE_VLLM_BACKENDS
             or not self.rollout.require_exact_token_ids

@@ -80,6 +80,8 @@ from self_summarization_agent.launcher_utils import (
 )
 from self_summarization_agent.judge_worker import READY
 from self_summarization_agent.rollout_collection import (
+    _InProcessOverlapJudgeClient,
+    build_collection_backend,
     _build_overlap_judge_client,
     _build_rollout_generator,
     _configured_task_count,
@@ -704,15 +706,9 @@ def _run_split_collection_worker(
     profile_id = sampling_profile_id(sampling_profile)
     group_size = config.evaluation.samples_per_task if split == "eval" else config.training.group_size
 
-    from self_summarization_agent.bcplus_backend import build_backend
-
     generator = None
     try:
-        backend = build_backend(
-            config.experiment.bc_plus_root,
-            config.retrieval,
-            worker_url=retrieval_worker_url,
-        )
+        backend = build_collection_backend(config, retrieval_worker_url)
         startup = time.monotonic()
         generator = _build_rollout_generator(config, checkpoint, split=split)
         print("[merged_collect] " + json.dumps({"event": "policy_startup", "split": split,
@@ -1304,9 +1300,11 @@ def run_merged_collect(
     # one fresh judge process for both complete raw artifacts.
     # ------------------------------------------------------------------
     if eval_judge_needed or train_judge_needed:
-        if not config.judge.enabled:
+        if not config.judge.enabled and config.benchmark.name == "swe_smith":
+            judge_client = _InProcessOverlapJudgeClient(judge=None, checkpoint_id=checkpoint_id)
+        elif not config.judge.enabled:
             raise ValueError("judge.enabled must be true for merged collection")
-        if overlap_judge_client is not None:
+        elif overlap_judge_client is not None:
             print("[merged_collect] Reusing overlap judge for remaining rows...", flush=True)
             judge_client = overlap_judge_client
         else:

@@ -1,9 +1,10 @@
 # Self-Summarization Agent
 
-This repo trains and evaluates a self-summarization research agent on BrowseComp-Plus. The runtime preserves exact token IDs across each append-only interval.
+This repo trains and evaluates a self-summarization research agent on BrowseComp-Plus and supports [SWE-Smith training](docs/swe_smith.md). The runtime preserves exact token IDs across each append-only interval.
 
 Current scope:
 - runtime loop with `search`, `get_document`, and `finish`
+- SWE-Smith repository repair with isolated E2B sandboxes, a shell, a file editor, and patch verification
 - runtime-controlled summarization after completed tool rounds
 - interval-level RL trajectories that preserve reasoning, tool actions, tool results, and boundary completions
 - BrowseComp-style run export

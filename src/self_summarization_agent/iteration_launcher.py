@@ -1010,7 +1010,7 @@ def run_training_iteration(
     # step instead starts the judge worker before collection and streams raw
     # rows to it as they complete; the post-collection judge phase then only
     # catches rows the stream missed.
-    use_merged_judge = config.judge.enabled
+    use_merged_judge = config.judge.enabled or config.benchmark.name == "swe_smith"
 
     # ------------------------------------------------------------------
     # Merged collect command (replaces eval_rollout, train_rollout,

@@ -428,7 +428,19 @@ class EpisodeRuntime:
             from self_summarization_agent.native_routing import NativeTurnParser
             self.native_parser = NativeTurnParser(
                 self.token_renderer.tokenizer, enable_thinking=self.token_renderer.enable_thinking,
+                tools=self._action_tools,
             )
+
+    _parallel_tool_calls = True
+
+    @property
+    def _action_tools(self):
+        return ACTION_TOOLS
+
+    def _interval_messages(self, user_prompt: str, summary: str | None = None) -> list[Message]:
+        if summary is None:
+            return build_initial_messages(user_prompt, native_tools=self._uses_native_tools)
+        return build_compacted_messages(user_prompt, summary, native_tools=self._uses_native_tools)
 
     def _initialize_ledger(self, active: _ActiveEpisode) -> None:
         if self.token_renderer is not None:
@@ -508,9 +520,9 @@ class EpisodeRuntime:
         if self._uses_native_tools:
             return ConversationPrompt(
                 state.messages,
-                tools=ACTION_TOOLS,
+                tools=self._action_tools,
                 tool_choice="auto",
-                parallel_tool_calls=True,
+                parallel_tool_calls=self._parallel_tool_calls,
                 generation_kind="action",
             )
         return ConversationPrompt(state.messages, generation_kind="action")
@@ -522,7 +534,7 @@ class EpisodeRuntime:
         if self._uses_native_tools:
             return ConversationPrompt(
                 messages,
-                tools=ACTION_TOOLS,
+                tools=self._action_tools,
                 tool_choice=FORCED_FINISH_TOOL_CHOICE,
                 parallel_tool_calls=False,
                 generation_kind="forced_answer",
@@ -924,7 +936,7 @@ class EpisodeRuntime:
             query_id=query_id,
             user_prompt=user_prompt,
             context_threshold_tokens=self.context_threshold_tokens,
-            messages=build_initial_messages(user_prompt, native_tools=self._uses_native_tools),
+            messages=self._interval_messages(user_prompt),
         )
         active = _ActiveEpisode(
             state=state,
@@ -996,6 +1008,13 @@ class EpisodeRuntime:
             return None
         payloads = [{"tool_name": call.name, "arguments": call.arguments} for call in calls]
         return calls, json.dumps(payloads[0] if len(calls) == 1 else payloads, ensure_ascii=False), message
+
+    def _valid_tool_round(self, calls: list[_ToolInvocation]) -> bool:
+        keys = {"search": "query", "get_document": DOCUMENT_ID_ARGUMENT}
+        return all(call.name in keys and isinstance(call.arguments.get(keys[call.name]), str) for call in calls)
+
+    def _finish_answer(self, call: _ToolInvocation, message: Message | None) -> str | None:
+        return call.arguments.get("answer")
 
     def _prepare_action_output(
         self,
@@ -1069,9 +1088,8 @@ class EpisodeRuntime:
             )
             return None
 
-        tool_name, arguments = first_call.name, first_call.arguments
-        if tool_name == "finish":
-            answer = arguments.get("answer")
+        if first_call.name == "finish":
+            answer = self._finish_answer(first_call, assistant_message)
             if not isinstance(answer, str):
                 active.result = self._malformed_result(
                     active,
@@ -1115,12 +1133,7 @@ class EpisodeRuntime:
             )
             return None
 
-        retrieval_arguments = {"search": "query", "get_document": DOCUMENT_ID_ARGUMENT}
-        if any(
-            call.name not in retrieval_arguments
-            or not isinstance(call.arguments.get(retrieval_arguments[call.name]), str)
-            for call in calls
-        ):
+        if not self._valid_tool_round(calls):
             active.result = self._malformed_result(
                 active,
                 prompt,
@@ -1454,7 +1467,7 @@ class EpisodeRuntime:
         if self._uses_native_tools:
             prompt = ConversationPrompt(
                 prompt.messages,
-                tools=ACTION_TOOLS,
+                tools=self._action_tools,
                 tool_choice="none",
                 parallel_tool_calls=False,
                 generation_kind="summary",
@@ -1572,9 +1585,7 @@ class EpisodeRuntime:
             active.result = self._penalized_result(active, status="empty_summary")
             return
         state.latest_summary = summary_extraction.summary
-        state.messages = build_compacted_messages(
-            state.user_prompt, summary_extraction.summary, native_tools=self._uses_native_tools
-        )
+        state.messages = self._interval_messages(state.user_prompt, summary_extraction.summary)
         active.token_usage.retired_round_count += retired_count
         active.summary_turns.append(summary_turn_id)
         self._initialize_ledger(active)

@@ -3,12 +3,13 @@ import json
 import re
 from typing import Any
 
+from jsonschema import Draft202012Validator
 from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionRequest
 from vllm.reasoning.qwen3_reasoning_parser import Qwen3ReasoningParser
 from vllm.tool_parsers.qwen3coder_tool_parser import Qwen3CoderToolParser
 
 from self_summarization_agent.models import Message, ToolCall
-from self_summarization_agent.prompts import ACTION_TOOLS, DOCUMENT_ID_ARGUMENT
+from self_summarization_agent.prompts import ACTION_TOOLS
 from self_summarization_agent.token_renderer import recover_json_call, unique_json_object
 
 _CALL_OR_PROTOCOL_START = re.compile(
@@ -26,7 +27,6 @@ _CALL = re.compile(
     rf"(?:<parameter=[a-z_]+>{_PARAMETER_TEXT}</parameter>\s*)*"
     r"</function>\s*</tool_call>\s*"
 )
-_BROWSECOMP_KEYS = {"search": "query", "get_document": DOCUMENT_ID_ARGUMENT, "finish": "answer"}
 
 
 def _recover_call_wrapper(body: str) -> str:
@@ -56,15 +56,20 @@ class _StrictQwenToolParser(Qwen3CoderToolParser):
 
 
 class NativeTurnParser:
-    def __init__(self, tokenizer, *, enable_thinking: bool):
+    def __init__(self, tokenizer, *, enable_thinking: bool, tools=ACTION_TOOLS):
         self.reasoning_parser = Qwen3ReasoningParser(
             tokenizer, chat_template_kwargs={"enable_thinking": enable_thinking})
-        self.request = ChatCompletionRequest(messages=[], tools=ACTION_TOOLS)
+        self.request = ChatCompletionRequest(messages=[], tools=tools)
+        self.validators = {
+            tool.function.name: Draft202012Validator(tool.function.parameters)
+            for tool in self.request.tools
+        }
+        # Whitespace can be significant in shell commands and editor replacements.
+        self.strip_arguments = tools == ACTION_TOOLS
         self.tool_parser = _StrictQwenToolParser(tokenizer, self.request.tools)
 
     def _valid_call(self, name: str, args: dict[str, Any]) -> bool:
-        key = _BROWSECOMP_KEYS.get(name)
-        return key is not None and set(args) == {key} and isinstance(args[key], str)
+        return name in self.validators and self.validators[name].is_valid(args)
 
     def _xml_calls(self, suffix: str) -> list[tuple[str, dict[str, Any]]] | None:
         position = 0
@@ -108,7 +113,7 @@ class NativeTurnParser:
             return message
         if not all(self._valid_call(name, args) for name, args in calls):
             return None
-        if recovered is None:
+        if recovered is None and self.strip_arguments:
             calls = [(name, {k: v.strip() for k, v in args.items()}) for name, args in calls]
         message.content = prefix
         message.tool_calls = [

@@ -18,7 +18,7 @@ from self_summarization_agent.config import (
     ("loader", "path"),
     [(load_run_config, "configs/run/default.yaml"), (load_train_config, "configs/train/default.yaml")],
 )
-def test_only_browsecomp_is_supported(loader, path, name) -> None:
+def test_unknown_benchmark_is_rejected(loader, path, name) -> None:
     assert loader(path).benchmark.name == "browsecomp"
     with pytest.raises(ValueError, match="benchmark.name must be browsecomp"):
         loader(path, {"benchmark.name": name})

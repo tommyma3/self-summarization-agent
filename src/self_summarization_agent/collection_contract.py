@@ -57,7 +57,15 @@ def collection_profile_id(config: Any, checkpoint: Path, *, existing_id: str | N
     identity = dict(contract=TITO_CONTRACT, routing_policy="recover_calls_plain_summary_v1", template=load_chat_template(config.model.chat_template_path),
                     thinking=config.model.enable_thinking, backend=config.rollout.backend,
                     checkpoint=str(checkpoint), tokenizer_files={})
-    if getattr(config.rollout, "browsecomp_native_tools", False) or config.rollout.backend in VLLM_SERVER_BACKENDS:
+    if getattr(getattr(config, "benchmark", None), "name", None) == "swe_smith":
+        from self_summarization_agent.swe_smith import ENV_OPTIONS, RECAP_REVISION, SweSmithBackend
+        backend = SweSmithBackend.from_config(config)
+        identity["swe_smith"] = {
+            "revision": RECAP_REVISION, "environment": ENV_OPTIONS, "vllm": version("vllm"),
+            "system": backend.system, "tools": backend.tools,
+            "tasks": sha256(Path(config.dataset.swe_smith_path).read_bytes()).hexdigest(),
+        }
+    elif getattr(config.rollout, "browsecomp_native_tools", False) or config.rollout.backend in VLLM_SERVER_BACKENDS:
         from self_summarization_agent.prompts import ACTION_TOOLS, build_native_tool_system_prompt, build_forced_answer_prompt
         identity["browsecomp_native_tools"] = [build_native_tool_system_prompt(), ACTION_TOOLS,
                                                build_forced_answer_prompt(native_tools=True)]

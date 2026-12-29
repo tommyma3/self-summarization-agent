@@ -1,0 +1,76 @@
+# RECAP SWE working context and generation limits, using this project's GRPO trainer.
+experiment:
+  name: qwen-swe-smith-grpo
+  seed: 42
+  output_root: .
+
+benchmark:
+  name: swe_smith
+  reward_profile: binary_zero_one
+
+dataset:
+  swe_smith_path: artifacts/swe_smith/tasks/train.jsonl
+
+collection:
+  train_task_count: 8
+
+model:
+  model_path: /124090467/Qwen/Qwen3.5-9B
+  dtype: bfloat16
+  max_new_tokens: 4096
+  temperature: 1.0
+  top_p: 1.0
+  do_sample: true
+  enable_thinking: false
+  chat_template_path: src/self_summarization_agent/chat_templates/qwen3_5_initial.jinja
+
+rollout:
+  backend: vllm_offline
+  gpu_ids: [0, 1]
+  tensor_parallel_size: 2
+  max_model_len: 65536
+  max_concurrent_episodes: 8
+  cache_gpu_ids: [0, 1, 2, 3]
+  require_exact_token_ids: true
+  enable_prefix_caching: true
+
+runtime:
+  context_threshold_tokens: 32768
+  max_context_tokens: 65536
+  max_summary_tokens: 8192
+  max_compactions: 3
+  force_answer_at_compaction_limit: false
+
+judge:
+  # The sandbox grades the submitted patch in a fresh VM.
+  enabled: false
+
+training:
+  advantage_estimator: group_relative
+  backend: verl_ray
+  gpu_ids: [0, 1, 2, 3]
+  fsdp_version: 2
+  data_parallel_size: 4
+  activation_checkpointing: true
+  max_sequence_length: 65536
+  group_size: 8
+  update_epochs: 1
+  minibatch_size: 64
+  learning_rate: 1.0e-6
+  verl:
+    runtime_env:
+      env_vars:
+        RAY_ACCEL_ENV_VAR_OVERRIDE_ON_ZERO: "0"
+        PYTORCH_ALLOC_CONF: "expandable_segments:True"
+      excludes: ["pyproject.toml", ".python-version", "uv.lock"]
+    fsdp:
+      sparse_policy_head: true
+      zero_advantage_forward_only: true
+      ppo_max_token_len_per_gpu: 49152
+      log_prob_max_token_len_per_gpu: 49152
+      use_dynamic_bsz: true
+      use_torch_compile: false
+      ulysses_sequence_parallel_size: 4
+      forward_prefetch: true
+      param_offload: true
+      optimizer_offload: true

@@ -36,7 +36,9 @@ def load_query_examples(
         if dataset_config.decrypted_path
         else default_decrypted_path(bc_plus_root)
     )
-    if decrypted_path.exists():
+    if dataset_config.swe_smith_path:
+        examples = _load_swe_smith_examples(Path(dataset_config.swe_smith_path))
+    elif decrypted_path.exists():
         examples = _load_decrypted_examples(decrypted_path)
     else:
         if require_answers:
@@ -64,6 +66,34 @@ def load_query_examples(
         shuffle=True if partitioned else dataset_config.shuffle,
         seed=dataset_config.split_seed if partitioned else seed,
     )
+
+
+def _load_swe_smith_examples(path: Path) -> list[QueryExample]:
+    # The environment reads the grading fields privately at reset. Never put
+    # test names, gold patches or solutions in QueryExample or worker payloads.
+    examples = {}
+    with path.open(encoding="utf-8") as stream:
+        for number, line in enumerate(stream, 1):
+            if not line.strip():
+                continue
+            row = json.loads(line)
+            if not isinstance(row, dict) or not all(
+                isinstance(row.get(key), str) and row[key].strip()
+                for key in ("instance_id", "problem_statement", "repo", "image_name")
+            ):
+                raise ValueError(f"Invalid SWE-Smith task at {path}:{number}")
+            for key in ("FAIL_TO_PASS", "PASS_TO_PASS"):
+                tests = row.get(key)
+                if (not isinstance(tests, list) or (key == "FAIL_TO_PASS" and not tests)
+                        or not all(isinstance(test, str) and test for test in tests)):
+                    raise ValueError(f"Invalid {key} at {path}:{number}")
+            task_id = row["instance_id"]
+            if task_id in examples:
+                raise ValueError(f"Duplicate SWE-Smith instance_id at {path}:{number}")
+            examples[task_id] = QueryExample(task_id, row["problem_statement"])
+    if not examples:
+        raise ValueError(f"No SWE-Smith tasks in {path}")
+    return list(examples.values())
 
 
 def _load_decrypted_examples(path: Path) -> list[QueryExample]:

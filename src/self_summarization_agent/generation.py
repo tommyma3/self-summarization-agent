@@ -690,6 +690,7 @@ def build_generator(
     sampling_extra: dict[str, Any] | None = None,
     engine_seed: int | None = None,
     browsecomp_native_tools: bool = False,
+    native_tools: bool = False,
     collect_engine_metrics: bool = False,
 ) -> TextGenerator:
     sampling_extra = dict(sampling_extra or {})
@@ -725,7 +726,7 @@ def build_generator(
             model_path=model_path,
             engine_seed=engine_seed,
             collect_engine_metrics=collect_engine_metrics,
-            supports_native_tools=browsecomp_native_tools,
+            supports_native_tools=native_tools or browsecomp_native_tools,
             max_new_tokens=max_new_tokens,
             temperature=temperature,
             top_p=top_p,
