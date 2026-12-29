@@ -31,6 +31,11 @@ and `PASS_TO_PASS`. Only the issue text becomes the user message. The verifier
 requires at least one failing test. The upstream `rollouts/train.jsonl` contains
 repeated visits and is unused here.
 
+## Choose a sandbox backend
+
+For [remote Docker with optional gVisor](swe_docker.md), use the worker setup and
+collector override in that guide and skip the E2B template step.
+
 ## Build E2B templates
 
 Export `E2B_API_KEY` in the rollout environment. Building templates and running

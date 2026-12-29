@@ -1,10 +1,11 @@
 Metadata-Version: 2.4
 Name: self-summarization-agent
 Version: 0.1.0
-Summary: Token-preserving self-summarization runtime for BrowseComp-Plus
+Summary: Token-preserving self-summarization runtime for BrowseComp-Plus and SWE-Smith
 Requires-Python: <3.13,>=3.12
 Description-Content-Type: text/markdown
 Requires-Dist: datasets>=4.0.0
+Requires-Dist: jsonschema>=4.0
 Requires-Dist: faiss-cpu>=1.13.2
 Requires-Dist: peft>=0.19.1
 Requires-Dist: pyserini>=1.4.0
@@ -25,13 +26,16 @@ Requires-Dist: vllm>=0.19.1
 Requires-Dist: tensordict>=0.10
 Requires-Dist: flash-linear-attention[cuda]
 Requires-Dist: causal-conv1d
+Provides-Extra: swe-smith
+Requires-Dist: e2b==2.46.4; extra == "swe-smith"
 
 # Self-Summarization Agent
 
-This repo trains and evaluates a self-summarization research agent on BrowseComp-Plus. The runtime preserves exact token IDs across each append-only interval.
+This repo trains and evaluates a self-summarization research agent on BrowseComp-Plus and supports [SWE-Smith training](docs/swe_smith.md). The runtime preserves exact token IDs across each append-only interval.
 
 Current scope:
 - runtime loop with `search`, `get_document`, and `finish`
+- SWE-Smith repository repair with isolated E2B sandboxes, a shell, a file editor, and patch verification
 - runtime-controlled summarization after completed tool rounds
 - interval-level RL trajectories that preserve reasoning, tool actions, tool results, and boundary completions
 - BrowseComp-style run export
@@ -229,10 +233,10 @@ grouped = group_samples_by_query(samples)
 What the runtime returns:
 - `turn_records` as generation-level diagnostics for tool-call, summary, and final-answer steps
 - `trajectory_records` as the actual RL samples, one per compaction/final-answer interval
-- `turn_rewards` aligned with trajectory ids and shared across every interval in a rollout. By default, success earns 1 and failure earns 0, including malformed output, budget exhaustion, and overlong rollouts.
+- `turn_rewards` aligned with trajectory ids and shared across every interval in a rollout. By default, success earns 1 and failure earns 0, including unanswered BrowseComp format failures, budget exhaustion, and overlong rollouts. For terminal tasks a valid verifier score takes precedence over a format failure.
 - `summary_turns`, `retrieved_docids`, and `tool_call_counts`
 
-Each training interval begins with the same system instructions and the same original user request. After the first compaction, the latest compressed agent history is appended as a separate conditioning-only user message wrapped in `<summary>...</summary>`. On the OpenAI-compatible path, `search`, `get_document`, and `finish` are native function tools and tool results are linked `role: tool` messages. Summary boundaries are terminal runtime-control `user` messages, while forced-answer boundaries remain terminal runtime-control `system` messages; both are appended without changing the earlier interval prefix. API `tool_choice` disables tools for a summary or requires `finish` for a forced answer. The generated summary remains a normal assistant message and must contain `<summary>...</summary>`. The runtime stores its extracted body for metrics and diagnostics, then rewraps that body when constructing the next interval after the unchanged task prefix. The runtime preserves the structured assistant reasoning, tool calls, tool-call IDs, and full raw sampled completion.
+Each training interval begins with the same system instructions and the same original user request. After the first compaction, the latest compressed agent history is appended as a separate conditioning-only user message wrapped in `<summary>...</summary>`. On the OpenAI-compatible path, `search`, `get_document`, and `finish` are native function tools and tool results are linked `role: tool` messages. Summary boundaries are terminal runtime-control `user` messages, while forced-answer boundaries remain terminal runtime-control `system` messages; both are appended without changing the earlier interval prefix. API `tool_choice` disables tools for a summary or requires `finish` for a forced answer. The generated summary remains a normal assistant message and can contain either a `<summary>...</summary>` block or untagged summary text after thinking. The runtime stores the extracted summary for metrics and diagnostics, then rewraps that body when constructing the next interval after the unchanged task prefix. The runtime preserves the structured assistant reasoning, tool calls, tool-call IDs, and full raw sampled completion.
 
 The default training preset enables `rollout.browsecomp_native_tools` for offline vLLM BrowseComp-Plus rollouts. Native mode renders the three function schemas once at each interval start, dispatches calls parsed from sampled IDs, and appends linked tool results. Summary and forced-answer generations use constrained decoding. Use a fresh output directory when changing formats because the collection profiles differ.
 
@@ -294,18 +298,42 @@ python -m self_summarization_agent.train_step --config configs/train/default.yam
 python -m self_summarization_agent.iteration_launcher --config configs/train/default.yaml --iteration 1 --latest-root /path/to/train-artifacts --resume
 ```
 
+#### Artifact storage
+
+The iteration launcher and critic warmup write new raw, judged, cached and
+evaluation rollouts as `*.jsonl.xz` by default. Each appended row is a separate
+lossless XZ stream. Decompression returns ordinary UTF-8 JSON Lines with the
+full trajectory, sampled token IDs, masks and logprobs. Read a file with
+`xz -dc FILE.jsonl.xz` or the project's `jsonl_io.open_jsonl`. Metrics stay plain.
+
+Use `--set collection.compress_rollouts=false` for new plain JSONL files.
+Resume keeps the existing format of each file and rejects ambiguous paths
+where both formats exist. Standalone collection, judging and caching commands
+use the requested filename, so give outputs a `.jsonl.xz` suffix to compress them.
+
+If a completed critic warmup references a plain `.jsonl` file that has since
+been compressed, the loader checks the decompressed bytes of its `.jsonl.xz`
+replacement against the original SHA-256 digest. Keep the original manifest
+and preserve every byte, including whitespace, when migrating such files.
+
+Checkpoint export hard-links each file in verl's `huggingface/` directory to
+the vLLM checkpoint root when the filesystem supports it. Both names share
+the same data, so treat published files as immutable. Filesystems without
+hard links use copies. Separate critic and optimizer state retain their
+original formats.
+
 For the intended GPU run:
 
 - each iteration's eval-then-train collection uses one collection-scoped FAISS worker; it is shut down and joined together with the policy collection boundary before judging begins
 - eval and training policy engines run in isolated subprocesses with their corresponding sampling profiles; process exit is the authoritative vLLM teardown boundary
-- rollout collection keeps up to `rollout.max_concurrent_episodes` active episodes, emits completed rollouts after each runtime round, and immediately refills freed slots instead of waiting for the slowest episode in a fixed batch
+- `rollout.max_concurrent_episodes` bounds active episodes. With offline vLLM, `rollout.completion_driven: true` advances each episode when its generation finishes. Nearby tool requests share a retrieval batch. The collection log reports wait time, tool time, generated tokens, and request latency.
 - exact `vllm_offline` training generations retain raw sampled-token logprobs and assemble v6 training caches directly from authoritative collection IDs and assistant masks before the policy process exits
 - after both raw artifacts are complete and policy/retrieval teardown is confirmed, one judge vLLM loads on GPUs 0-3 with tensor parallel size 4 and judges all pending eval rows followed by all pending training rows
 - `rollout.overlap_judge: true` instead overlaps merged collection with judging: the collection-scoped retrieval worker starts first, the judge engine loads before the policy children and sizes its GPU budget around the resident retrieval footprint, streamed raw rows are judged as they complete, and the post-collection judge phase only catches rows the stream missed; this requires the judge and policy engines to fit in GPU memory simultaneously (disjoint `judge.gpu_ids`/`rollout.gpu_ids` or reduced `judge.gpu_memory_utilization`) and falls back to sequential judging if the judge worker fails to start
 - `rollout.extra_sampling_params` supplies backend sampling options for training and evaluation; `evaluation.extra_sampling_params` overrides individual options for checkpoint evaluation, whose generator is constructed from the resolved evaluation profile instead of mutating the training generator
 - raw and judged rollout rows record the resolved sampling profile and its SHA-256 ID; eval metrics copy that identity, and resume rejects eval artifacts produced by a different profile
 - `judge_step` remains the resume/fallback path when only raw rollout artifacts exist; it can use a different judge model from `judge.model_path` and writes judged rollouts with `turn_rewards`
-- `cache_step` preserves complete rollout-native v6 caches without loading a model; when fallback rescoring is required, a GPU-0 policy scorer starts only after the judge process exits. Resume preserves completed v6 rows and regenerates older cache versions as v6
+- Merged collection reuses valid full-vocabulary rollout caches. After judge teardown, `rollout.cache_gpu_ids` selects GPUs for rescoring the remaining exact intervals. Each GPU loads one independent copy of the collection checkpoint. The default is `[0]`. Resume validates completed cache rows before processing the remainder.
 - interrupted iterations can be resumed with `--resume`; the launcher skips completed collection, judge, cache, training, and eval phases based on artifact validation, and `--resume-rollouts` remains a deprecated alias
 - training checkpoints are written through `.iteration-NNNNN.incomplete`; a complete staged checkpoint is promoted on resume, while an incomplete one is retained as `.stale-NNN` before the update is retried
 - training loads the same checkpoint on GPUs 0-3 through the distributed long-context backend
@@ -355,9 +383,9 @@ bin supports, evaluated at the exact first-generation prompt boundary.
 
 Each iteration first evaluates the carried critic, then freezes segment GAE
 advantages and targets `y = V_old + A` in `frozen_value_targets.json`. Critic
-training uses cross-entropy against targets interpolated between the two
-neighboring supports. The actor subsequently uses the original frozen
-advantages for every PPO epoch. Fitted predictions are diagnostics and supply
+training uses cross-entropy with the nearest value bin as the class label.
+A target halfway between two bins rounds to the higher bin. The actor uses
+the original frozen advantages for every PPO epoch. Fitted predictions are diagnostics and supply
 the next iteration's critic. No reward KL or step costs are added.
 
 Successful compaction bootstraps from the successor's wrapped-summary prefix;
@@ -408,8 +436,8 @@ scripts/train_iterations.sh --iterations 10 \
 ```
 
 Warmup collects exactly 50 training questions with four attempts each. The 200
-traces include failures; 40 questions (160 traces) fit the critic and 10 questions
-(40 traces) select its checkpoint. It requests no extra evaluation rollouts and
+traces include failures; 40 questions (up to 160 eligible traces) fit the critic and 10 questions
+(up to 40 eligible traces) select its checkpoint. Both splits include format failures with valid token evidence. Warmup requests no extra evaluation rollouts and
 preserves the existing 730/100 benchmark partition. The 10-question holdout is
 temporary warmup validation; its fixed-policy labels are not used to select
 checkpoints once the actor changes. A small number of positive outcomes limits
@@ -636,6 +664,8 @@ ambiguous packed position metadata.
 
 ### Policy training with verl FSDP
 
+See the [inference and training performance guide](docs/plans/2026-12-26-inference-training-performance.md#running-the-implemented-probes) for rollout scheduling, cache batching, actor replay and hierarchical critic benchmarks. The experiments are opt-in.
+
 The iteration launcher uses `training.backend: verl_ray` and `training.verl.worker_backend: verl_fsdp`. The driver packs cached intervals into verl batches, dispatches them to the FSDP worker group, and exports the updated policy as a vLLM-loadable checkpoint. When updating an older training YAML, remove any `model.backend: transformers` line so the model inherits the vLLM default.
 
 Example override:
@@ -657,12 +687,73 @@ Useful `training.verl` knobs:
 - Summarization happens only after a completed tool round.
 - `runtime.generated_token_budget` limits `budget_consumed_tokens`: all model completion tokens, including thinking, actions, summaries, and forced answers, plus each raw appended tool result counted once. `total_generated_tokens` remains model-output-only for reporting. Budget exhaustion takes priority over compaction.
 - Set `runtime.max_compactions` to a nonnegative integer (for example, `--set runtime.max_compactions=2`) to disable tool and generated-token budgets and their forced answers. After that many successful compactions, reaching `runtime.context_threshold_tokens` after a tool round ends the rollout as `overlong` with reward 0 on every interval by default. Add `--set runtime.force_answer_at_compaction_limit=true` to request one final answer at that boundary and judge it normally. With `max_compactions=0`, this boundary applies to the initial interval.
-- To test voluntary stopping on BrowseComp, use a fresh output directory and add `--set benchmark.reward_profile=voluntary_stopping` to a force-answer training run, such as `configs/train/native_segment_gae_force_answer.yaml`. A judged correct answer earns 1 when submitted voluntarily and 0.9 when requested at the compaction cap. All failures earn 0. Every interval shares the rollout label, and both kinds of correct answer count fully toward evaluation accuracy. The profile supports GRPO and interval value training.
+- During training, the BrowseComp voluntary-stopping presets give a correct voluntary answer 1, a correct cap-forced answer 0.9, and a wrong answer 0. During evaluation, only a correct voluntary answer earns credit. Reaching the context threshold after the last allowed compaction ends an unanswered evaluation rollout as `overlong` with reward 0. GRPO and interval value training use the rollout label for earlier actions, but the entire forced completion (including reasoning) has no policy loss. Voluntary answers remain trainable. The default binary reward profile does not mask forced answers.
 - Compaction and forced-answer instructions are appended to the current interval; they never replace or reconstruct its preceding context.
 - `model.chat_template_path` selects the agent chat template. The bundled Qwen3.5 template formats the initial system and user messages, including tool definitions and any carried summary. During the interval, the runtime appends generated tokens, tool results, and controls to the token ledger.
 - A successful compaction starts a fresh interval with the unchanged system instructions, unchanged original user request, and the latest `<summary>...</summary>`-wrapped compressed agent history; no raw assistant/tool tail is retained.
 - RL training data is produced as one sparse-masked sample per interval: action, tool-call, summary, and final-answer tokens are trainable, while tool results and runtime-control prompts are context-only.
-- Malformed tool calls terminate the rollout immediately and assign reward 0 to every interval.
+- The runtime can route a recognizable JSON tool call or a complete native function missing its outer wrapper. Unrecoverable calls and empty, malformed, or oversized summaries terminate the rollout. A valid task verifier score applies to every interval. A format failure without a score receives zero. GRPO counts the run once and policy loss masks only the failed generation, including its reasoning. Segment critics train on every interval start and token critics train on sampled positions including the failed step.
+
+### Launch voluntary-stopping runs
+
+Run each command separately from the repository root. Both presets use three compactions and a 16,000-token threshold. For each fresh run root, initialize its `latest` pointer to the same base actor with `write_latest_checkpoint`. The Segment Value command disables critic warmup so the two runs collect the same rollout budget.
+
+```bash
+scripts/train_iterations.sh --iterations 10 --config configs/train/native_grpo_voluntary_stopping.yaml \
+  --latest-root artifacts/train/qwen-bcplus-native-grpo-voluntary-stopping-format-recovery
+
+scripts/train_iterations.sh --iterations 10 --config configs/train/native_segment_gae_voluntary_stopping.yaml \
+  --latest-root artifacts/train/qwen-bcplus-native-segment-gae-voluntary-stopping-pre-final-epoch-format-recovery \
+  --set training.value_pretraining.enabled=false
+```
+
+The Segment GAE preset uses two critic passes on GPUs 0–3. With
+`training.value.baseline_timing=pre_final_epoch`, it refreshes segment GAE
+targets before each pass and freezes the last pass's starting values for PPO.
+With two passes, the actor uses values measured after pass one. With one pass,
+it uses the initial critic. Each iteration saves the fully fitted critic for
+the next iteration. The preset uses a fresh run root for this timing mode.
+The 32-rollout optimizer minibatch is **global**; the 8-prefix training limit
+and 8,192 padded-token budget are **per GPU**. Only prefix-end logits are
+gathered, so every interval keeps its original rollout weight and frozen GAE
+target. Qwen3.5 needs no padding mask here: padding is on the right, and the
+causal model is scored only at the last real token. Token-level critics still
+use their explicit mask. To fit on one GPU, add `--set 'training.value.gpu_ids=[0]'`.
+To compare one GPU with the configured set on saved data, use
+`scripts/benchmark_separate_value.py` with this preset and all four GPUs visible.
+
+Two-head critic for research and summary turns
+---------------------------------------------
+
+The `hierarchical_gae_value` estimator scores the exact prompt before each
+assistant generation. One categorical head evaluates tool and answer turns.
+The other evaluates summary requests. Both predict the final verifier reward.
+Research targets follow successive turns (`training.value.gae_lambda=0.90`),
+including the summary head at a compaction boundary. Summary targets follow
+successive summary requests (`training.value.summary_gae_lambda=1.00` gives
+Monte Carlo). Both sets of values are frozen before fitting the current batch.
+Both heads train with nearest-bin cross-entropy on the 51-point support. For
+example, a return of 0.865 selects bin 43 (value 0.86), and its loss is
+`-log p[43]`. PPO computes each advantage from the unrounded return and
+assigns it to the eligible sampled tokens of that generation.
+The critic also fits masked forced answers and malformed generations. Its loss
+averages decisions within each rollout and gives each rollout equal weight.
+
+The hierarchical critic batches decision prefixes across GPUs for both fitting
+and evaluation. Prefixes longer than `max_prefix_tokens_per_batch` run one per
+GPU. For Qwen3.5, all decision anchors precede the right padding, so both heads
+can use the backbone's causal attention without a separate padding mask.
+
+For a fresh run, initialize the run root’s `latest` pointer to the base actor
+as in the voluntary-stopping runs above.
+
+```bash
+scripts/train_iterations.sh --iterations 10 --config configs/train/native_hierarchical_gae_voluntary_stopping.yaml \
+  --latest-root artifacts/train/native-hierarchical-gae-voluntary-stopping
+```
+
+For the all-Monte-Carlo comparison, add `--set training.value.gae_lambda=1.0`
+and use a separate training root.
 
 Token Monte Carlo critic for BrowseComp-Plus
 -------------------------------------------

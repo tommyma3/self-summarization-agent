@@ -65,6 +65,8 @@ def collection_profile_id(config: Any, checkpoint: Path, *, existing_id: str | N
             "system": backend.system, "tools": backend.tools,
             "tasks": sha256(Path(config.dataset.swe_smith_path).read_bytes()).hexdigest(),
         }
+        if config.benchmark.sandbox_backend != "e2b":
+            identity["swe_smith"]["sandbox"] = config.benchmark.sandbox_backend + "_v1"
     elif getattr(config.rollout, "browsecomp_native_tools", False) or config.rollout.backend in VLLM_SERVER_BACKENDS:
         from self_summarization_agent.prompts import ACTION_TOOLS, build_native_tool_system_prompt, build_forced_answer_prompt
         identity["browsecomp_native_tools"] = [build_native_tool_system_prompt(), ACTION_TOOLS,

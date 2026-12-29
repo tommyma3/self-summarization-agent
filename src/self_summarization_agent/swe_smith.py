@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, replace
+from functools import partial
 from typing import Any, Callable
 
 from self_summarization_agent.models import Message
@@ -35,6 +36,12 @@ class SweSmithBackend:
         except ImportError as exc:
             raise ImportError("Set up the pinned RECAP environment as described in docs/swe_smith.md") from exc
 
+        env_type = SweAgentEnv
+        if config.benchmark.sandbox_backend != "e2b":
+            from self_summarization_agent.remote_docker import RemoteDockerEnv
+            runtime = "runc" if config.benchmark.sandbox_backend == "remote_docker_runc" else "runsc"
+            env_type = partial(RemoteDockerEnv, runtime=runtime)
+
         def validate(action):
             try:
                 parse_tool_action(action, require_qwen_xml=False)
@@ -43,9 +50,9 @@ class SweSmithBackend:
             return True
 
         def create_env():
-            # The upstream semaphore counts *live* VMs. Every admitted slot must
+            # The upstream semaphore counts *live* sandboxes. Every admitted slot must
             # be able to acquire one before the next batched generation.
-            return SweAgentEnv(
+            return env_type(
                 data_path=config.dataset.swe_smith_path,
                 e2b_create_concurrency=config.rollout.max_concurrent_episodes,
                 **ENV_OPTIONS,
@@ -71,7 +78,7 @@ async def _batch(coroutines):
 
 
 class SweSmithRuntime(EpisodeRuntime):
-    """One persistent VM per rollout, including repeated samples of the same task."""
+    """One persistent sandbox per rollout, including repeated samples of the same task."""
 
     backend: SweSmithBackend
     _parallel_tool_calls = False

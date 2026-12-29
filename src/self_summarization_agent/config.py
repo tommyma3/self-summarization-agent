@@ -32,10 +32,15 @@ class ExperimentConfig:
 class BenchmarkConfig:
     name: str = "browsecomp"
     reward_profile: str = BINARY_REWARD
+    sandbox_backend: str = "e2b"
 
     def __post_init__(self) -> None:
         if self.name not in {"browsecomp", "swe_smith"}:
             raise ValueError("benchmark.name must be browsecomp or swe_smith")
+        if self.sandbox_backend not in {"e2b", "remote_docker", "remote_docker_runc"}:
+            raise ValueError("benchmark.sandbox_backend must be e2b, remote_docker or remote_docker_runc")
+        if self.sandbox_backend != "e2b" and self.name != "swe_smith":
+            raise ValueError("remote_docker requires benchmark.name=swe_smith")
         reward_bounds(self.reward_profile)
 
 
