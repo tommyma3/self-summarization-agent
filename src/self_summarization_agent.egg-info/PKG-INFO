@@ -1,7 +1,7 @@
 Metadata-Version: 2.4
 Name: self-summarization-agent
 Version: 0.1.0
-Summary: Token-preserving self-summarization runtime for research and terminal benchmarks
+Summary: Token-preserving self-summarization runtime for BrowseComp-Plus
 Requires-Python: <3.13,>=3.12
 Description-Content-Type: text/markdown
 Requires-Dist: datasets>=4.0.0
@@ -25,13 +25,10 @@ Requires-Dist: vllm>=0.19.1
 Requires-Dist: tensordict>=0.10
 Requires-Dist: flash-linear-attention[cuda]
 Requires-Dist: causal-conv1d
-Requires-Dist: harbor==0.1.44
 
 # Self-Summarization Agent
 
-This repo trains a self-summarization agent on BrowseComp-Plus and supports Terminal-Bench 2.0 with a Terminus-KIRA scaffold that preserves token-in/token-out intervals.
-
-For the pinned Harbor setup, evaluation configs, local vision profile, and verifier-backed collection, see [Terminal-Bench usage](docs/terminal-bench.md). Use `uv sync --locked --extra terminal-bench` to install the optional benchmark dependencies.
+This repo trains and evaluates a self-summarization research agent on BrowseComp-Plus. The runtime preserves exact token IDs across each append-only interval.
 
 Current scope:
 - runtime loop with `search`, `get_document`, and `finish`
@@ -317,11 +314,10 @@ For the intended GPU run:
 - after the last requested update, run `iteration_launcher --iteration N --eval-only --resume` to evaluate final checkpoint `N`, because there is no following training iteration to evaluate it
 - the launcher advances `latest` only after the next checkpoint is complete and vLLM-loadable
 
-The checked-in training and evaluation configs use Qwen3.5 thinking-mode
-sampling: BrowseComp uses temperature 1.0 and presence penalty 1.5; SWE-dev and
-Terminal-Bench use temperature 0.6 and presence penalty 0.0. Both presets enable
-sampling with top-p 0.95, top-k 20, min-p 0.0, and repetition penalty 1.0.
-These settings affect generation; training still uses raw policy logprobs.
+The default BrowseComp-Plus configuration uses Qwen3.5 thinking-mode sampling
+with temperature 1.0, presence penalty 1.5, top-p 0.95, top-k 20, min-p 0.0,
+and repetition penalty 1.0. These settings affect generation. Training uses
+raw policy logprobs.
 
 The default BrowseComp-Plus preset checks the 16,000-token threshold after each
 tool round. It allows four successful compactions and ends the rollout with

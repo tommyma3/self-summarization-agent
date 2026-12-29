@@ -77,14 +77,12 @@ class UnsupportedTokenBoundary(ValueError):
 
 
 class QwenAgentTokenRenderer:
-    def __init__(self, tokenizer: Any, *, enable_thinking: bool, native_tools: bool = False,
-                 scaffold_fingerprint: str | None = None, forced_control: str | None = None,
-                 summary_control: str | None = None) -> None:
+    def __init__(self, tokenizer: Any, *, enable_thinking: bool, native_tools: bool = False) -> None:
         self.tokenizer = tokenizer
         self.enable_thinking = enable_thinking
         self.native_tools = native_tools
-        self.forced_control = forced_control or build_forced_answer_prompt(native_tools=native_tools)
-        self.summary_control = summary_control or build_summary_prompt()
+        self.forced_control = build_forced_answer_prompt(native_tools=native_tools)
+        self.summary_control = build_summary_prompt()
         approved = load_chat_template(TEMPLATE_PATH)
         if tokenizer.chat_template != approved:
             raise ValueError("TITO requires the repository qwen3_5_initial.jinja template")
@@ -96,9 +94,7 @@ class QwenAgentTokenRenderer:
         tokenizer_spec = backend.to_str() if backend is not None else json.dumps(
             tokenizer.get_vocab(), sort_keys=True, ensure_ascii=False)
         identity = [TITO_CONTRACT, approved, tokenizer_spec, enable_thinking, native_tools]
-        if scaffold_fingerprint is not None:
-            identity.extend([scaffold_fingerprint, self.forced_control, self.summary_control])
-        elif native_tools:
+        if native_tools:
             identity.append(self.forced_control)
         self.fingerprint = sha256(json.dumps(identity, ensure_ascii=False).encode()).hexdigest()
 

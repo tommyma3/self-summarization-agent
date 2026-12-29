@@ -8,7 +8,7 @@ from pathlib import Path
 from typing import Any, Iterable
 
 from self_summarization_agent.chat_template import REPO_ROOT, load_chat_template
-from self_summarization_agent.config import VLLM_SERVER_BACKENDS, runtime_config_identity
+from self_summarization_agent.config import VLLM_SERVER_BACKENDS
 from self_summarization_agent.rewards import BINARY_REWARD
 from self_summarization_agent.token_stream import TITO_CONTRACT, TITO_COLLECTION_VERSION
 
@@ -56,33 +56,14 @@ def collection_profile_id(config: Any, checkpoint: Path, *, existing_id: str | N
     identity = dict(contract=TITO_CONTRACT, routing_policy="recover_calls_plain_summary_v1", template=load_chat_template(config.model.chat_template_path),
                     thinking=config.model.enable_thinking, backend=config.rollout.backend,
                     checkpoint=str(checkpoint), tokenizer_files={})
-    benchmark = getattr(getattr(config, "benchmark", None), "name", "browsecomp")
-    if benchmark == "browsecomp" and (getattr(config.rollout, "browsecomp_native_tools", False)
-                                      or config.rollout.backend in VLLM_SERVER_BACKENDS):
+    if getattr(config.rollout, "browsecomp_native_tools", False) or config.rollout.backend in VLLM_SERVER_BACKENDS:
         from self_summarization_agent.prompts import ACTION_TOOLS, build_native_tool_system_prompt, build_forced_answer_prompt
         identity["browsecomp_native_tools"] = [build_native_tool_system_prompt(), ACTION_TOOLS,
                                                build_forced_answer_prompt(native_tools=True)]
-    if "browsecomp_native_tools" in identity or benchmark in {"terminal-bench", "swe-dev"}:
         identity["native_turn_parser"] = ["qwen3.extract_reasoning", "qwen3_coder", "strict_tools_v1", version("vllm")]
     elif config.model.enable_thinking:
         identity["summary_thinking_boundary"] = "sampled_control_token_v1"
-    if benchmark in {"terminal-bench", "swe-dev"}:
-        from dataclasses import asdict
-        from self_summarization_agent.benchmarks.harbor_common.dataset import benchmark_identity
-        identity["benchmark"] = benchmark_identity(config.benchmark)
-        identity["runtime"] = runtime_config_identity(config.runtime)
-        if config.benchmark.name == "swe-dev":
-            # Catch local checkpoint replacement before accepting a stale cache.
-            # Checkpoints are immutable once published; metadata avoids repeatedly
-            # streaming multi-GB weights during the staged pipeline.
-            identity["policy_weight_files"] = [[p.name, p.stat().st_size, p.stat().st_mtime_ns]
-                for p in sorted(checkpoint.iterdir()) if p.is_file()
-                and p.suffix in {".safetensors", ".bin"}] if checkpoint.is_dir() else []
-            identity["selection"] = dict(train_task_count=config.collection.train_task_count,
-                eval_task_count=config.collection.eval_task_count, group_size=config.training.group_size,
-                eval_attempts=config.evaluation.samples_per_task, dataset=asdict(config.dataset),
-                seed=config.experiment.seed)
-    elif (dataset := getattr(config, "dataset", None)) is not None and dataset.train_limit is not None:
+    if (dataset := getattr(config, "dataset", None)) is not None and dataset.train_limit is not None:
         # Reject resume shortcuts for artifacts collected under a different
         # partition, including the old experiment-seed/shuffle-based split.
         identity["dataset_split"] = {
@@ -97,7 +78,7 @@ def collection_profile_id(config: Any, checkpoint: Path, *, existing_id: str | N
     if profile != BINARY_REWARD:
         identity["reward_profile"] = profile
     runtime = getattr(config, "runtime", None)
-    if getattr(runtime, "max_compactions", None) is not None and "runtime" not in identity:
+    if getattr(runtime, "max_compactions", None) is not None:
         identity["runtime"] = dict(max_compactions=runtime.max_compactions,
             context_threshold_tokens=runtime.context_threshold_tokens,
             max_context_tokens=runtime.max_context_tokens, max_summary_tokens=runtime.max_summary_tokens)

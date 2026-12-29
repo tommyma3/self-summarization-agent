@@ -276,7 +276,7 @@ def separate_checkpoint_complete(path, *, expected_id=None):
                                                    target_encoding=method.get("encoding", "two_hot"))
                     or pair.get("method") != method or pair.get("version") != 2):
                 return False
-            if pair.get("actor_optimizer") == "persistent" and not (path / "swe_actor_optimizer.json").is_file():
+            if pair.get("actor_optimizer", "reset_each_iteration") != "reset_each_iteration":
                 return False
             advantages = json.loads((path / ADVANTAGES).read_text())
             if (pair.get("advantages_digest") != digest(advantages)

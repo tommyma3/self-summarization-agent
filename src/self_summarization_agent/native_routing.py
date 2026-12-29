@@ -7,7 +7,6 @@ from vllm.entrypoints.openai.chat_completion.protocol import ChatCompletionReque
 from vllm.reasoning.qwen3_reasoning_parser import Qwen3ReasoningParser
 from vllm.tool_parsers.qwen3coder_tool_parser import Qwen3CoderToolParser
 
-from self_summarization_agent.benchmarks.base import AgentScaffold
 from self_summarization_agent.models import Message, ToolCall
 from self_summarization_agent.prompts import ACTION_TOOLS, DOCUMENT_ID_ARGUMENT
 from self_summarization_agent.token_renderer import recover_json_call, unique_json_object
@@ -57,16 +56,13 @@ class _StrictQwenToolParser(Qwen3CoderToolParser):
 
 
 class NativeTurnParser:
-    def __init__(self, tokenizer, *, enable_thinking: bool, scaffold: AgentScaffold | None = None):
-        self.scaffold = scaffold
+    def __init__(self, tokenizer, *, enable_thinking: bool):
         self.reasoning_parser = Qwen3ReasoningParser(
             tokenizer, chat_template_kwargs={"enable_thinking": enable_thinking})
-        self.request = ChatCompletionRequest(messages=[], tools=scaffold.tools if scaffold else ACTION_TOOLS)
+        self.request = ChatCompletionRequest(messages=[], tools=ACTION_TOOLS)
         self.tool_parser = _StrictQwenToolParser(tokenizer, self.request.tools)
 
     def _valid_call(self, name: str, args: dict[str, Any]) -> bool:
-        if self.scaffold:
-            return self.scaffold.validate(name, args)
         key = _BROWSECOMP_KEYS.get(name)
         return key is not None and set(args) == {key} and isinstance(args[key], str)
 
@@ -110,12 +106,9 @@ class NativeTurnParser:
                 return None
         else:
             return message
-        if self.scaffold and (prefix or len(calls) != 1):
-            return None
         if not all(self._valid_call(name, args) for name, args in calls):
             return None
-        if self.scaffold is None and recovered is None:
-            # BrowseComp trims XML string arguments. Terminal keystrokes retain their whitespace.
+        if recovered is None:
             calls = [(name, {k: v.strip() for k, v in args.items()}) for name, args in calls]
         message.content = prefix
         message.tool_calls = [

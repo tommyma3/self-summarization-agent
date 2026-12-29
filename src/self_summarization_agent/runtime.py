@@ -9,7 +9,6 @@ from typing import TYPE_CHECKING, Any, Callable, Iterable, Iterator, Protocol
 LOGGER = logging.getLogger(__name__)
 
 from self_summarization_agent.backend import BrowseCompBackend, SearchResult
-from self_summarization_agent.benchmarks.base import AgentScaffold
 from self_summarization_agent.context import ContextManager
 from self_summarization_agent.models import EpisodeState, Message, RuntimeResult
 from self_summarization_agent.prompts import (
@@ -21,7 +20,6 @@ from self_summarization_agent.prompts import (
     build_forced_answer_prompt,
     build_initial_messages,
     format_tool_response,
-    format_compacted_summary,
     serialize_messages,
 )
 from self_summarization_agent.rewards import (
@@ -37,7 +35,7 @@ from self_summarization_agent.trajectory import (
 )
 from self_summarization_agent.token_stream import IntervalTokenLedger, TokenRequest
 from self_summarization_agent.token_renderer import (
-    SUMMARY_BODY_REGEX, MalformedThinking, UnsupportedTokenBoundary,
+    MalformedThinking, UnsupportedTokenBoundary,
     classify_thinking_closure, native_call_id, recover_json_call,
 )
 
@@ -407,7 +405,6 @@ class EpisodeRuntime:
     # so the episode can still complete.  None = no limit.
     tool_execution_timeout_seconds: float | None = 600
     reward_profile: str = BINARY_REWARD
-    scaffold: AgentScaffold | None = None
     max_compactions: int | None = None
     force_answer_at_compaction_limit: bool = False
     native_parser: "NativeTurnParser | None" = field(init=False, default=None)
@@ -426,20 +423,12 @@ class EpisodeRuntime:
             if not callable(getattr(self.model, "generate_token_batch", None)):
                 raise ValueError("This collector does not implement token-input generation")
             self.token_renderer = create_renderer()
-        if self.scaffold is not None:
-            if self.token_renderer is None or not self._requires_exact_token_ids():
-                raise ValueError("Benchmark scaffolds require exact token-in/token-out generation")
-            from self_summarization_agent.token_renderer import QwenAgentTokenRenderer
-            self.token_renderer = QwenAgentTokenRenderer(
-                self.token_renderer.tokenizer, enable_thinking=self.token_renderer.enable_thinking,
-                native_tools=True, scaffold_fingerprint=self.scaffold.fingerprint,
-                forced_control=self.scaffold.forced_control, summary_control=self.scaffold.summary_control)
 
         if self.token_renderer is not None and self._uses_native_tools:
             from self_summarization_agent.native_routing import NativeTurnParser
             self.native_parser = NativeTurnParser(
                 self.token_renderer.tokenizer, enable_thinking=self.token_renderer.enable_thinking,
-                scaffold=self.scaffold)
+            )
 
     def _initialize_ledger(self, active: _ActiveEpisode) -> None:
         if self.token_renderer is not None:
@@ -458,13 +447,7 @@ class EpisodeRuntime:
         request = active.token_ledger.request(self.token_renderer.header(prompt.generation_kind),
                                               generation_kind=prompt.generation_kind)
         available = self._token_context_limit() - len(request.prompt_token_ids)
-        return replace(request, max_new_tokens=max(0, min(getattr(self.model, "max_new_tokens", available), available)),
-                       # Prose-only reasoning in constrained control turns prevents
-                       # a wildcard from consuming a closing think tag and tools.
-                       response_regex=((r"[^<]*</think>\s*" if self.token_renderer.enable_thinking else "")
-                                       + (SUMMARY_BODY_REGEX if prompt.generation_kind == "summary"
-                                          else self.scaffold.forced_body_regex) + r"\s*")
-                       if self.scaffold is not None and prompt.generation_kind in {"summary", "forced_answer"} else None)
+        return replace(request, max_new_tokens=max(0, min(getattr(self.model, "max_new_tokens", available), available)))
 
     def _commit_token_input(self, active: _ActiveEpisode, prompt: ConversationPrompt):
         if active.token_ledger is None:
@@ -484,11 +467,9 @@ class EpisodeRuntime:
 
     @property
     def _uses_native_tools(self) -> bool:
-        return self.scaffold is not None or bool(getattr(self.model, "supports_native_tools", False))
+        return bool(getattr(self.model, "supports_native_tools", False))
 
     def _tool_calls_used(self, active: _ActiveEpisode) -> int:
-        if self.scaffold is not None:
-            return sum(active.tool_call_counts.values())
         return active.tool_call_counts.get("search", 0) + active.tool_call_counts.get("get_document", 0)
 
     def _remaining_tool_calls(self, active: _ActiveEpisode) -> int | None:
@@ -527,23 +508,22 @@ class EpisodeRuntime:
         if self._uses_native_tools:
             return ConversationPrompt(
                 state.messages,
-                tools=self.scaffold.tools if self.scaffold is not None else ACTION_TOOLS,
+                tools=ACTION_TOOLS,
                 tool_choice="auto",
-                parallel_tool_calls=self.scaffold is None,
+                parallel_tool_calls=True,
                 generation_kind="action",
             )
         return ConversationPrompt(state.messages, generation_kind="action")
 
     def _build_forced_answer_prompt(self, active: _ActiveEpisode) -> ConversationPrompt:
         messages = list(active.state.messages)
-        control = (self.scaffold.forced_control if self.scaffold is not None
-                   else build_forced_answer_prompt(native_tools=self._uses_native_tools))
+        control = build_forced_answer_prompt(native_tools=self._uses_native_tools)
         messages.append(Message(role="system", content=control))
         if self._uses_native_tools:
             return ConversationPrompt(
                 messages,
-                tools=self.scaffold.tools if self.scaffold is not None else ACTION_TOOLS,
-                tool_choice={"type": "function", "function": {"name": self.scaffold.finish_tool}} if self.scaffold is not None else FORCED_FINISH_TOOL_CHOICE,
+                tools=ACTION_TOOLS,
+                tool_choice=FORCED_FINISH_TOOL_CHOICE,
                 parallel_tool_calls=False,
                 generation_kind="forced_answer",
             )
@@ -939,18 +919,12 @@ class EpisodeRuntime:
             for output in outputs
         ]
 
-    def _initial_messages(self, user_prompt: str) -> list[Message]:
-        if self.scaffold is not None:
-            return [Message(role="system", content=self.scaffold.system_prompt),
-                    Message(role="user", content=user_prompt)]
-        return build_initial_messages(user_prompt, native_tools=self._uses_native_tools)
-
     def _new_active_episode(self, query_id: str, user_prompt: str) -> _ActiveEpisode:
         state = EpisodeState(
             query_id=query_id,
             user_prompt=user_prompt,
             context_threshold_tokens=self.context_threshold_tokens,
-            messages=self._initial_messages(user_prompt),
+            messages=build_initial_messages(user_prompt, native_tools=self._uses_native_tools),
         )
         active = _ActiveEpisode(
             state=state,
@@ -1069,7 +1043,7 @@ class EpisodeRuntime:
             return
         calls, normalized_output, assistant_message = parsed_action
         first_call = calls[0]
-        if len(calls) > 1 and (self.scaffold is not None or any(call.name == "finish" for call in calls)):
+        if len(calls) > 1 and any(call.name == "finish" for call in calls):
             active.result = self._malformed_result(
                 active, prompt, raw_output, prompt_tokens=prompt_tokens,
                 completion_tokens=generated_output.completion_tokens, generation_kind=generation_kind,
@@ -1096,12 +1070,8 @@ class EpisodeRuntime:
             return None
 
         tool_name, arguments = first_call.name, first_call.arguments
-        scaffold_complete = self.scaffold is not None and self.scaffold.is_complete(
-            tool_name, query_id=query_id, forced=False
-        )
-
-        if scaffold_complete or (self.scaffold is None and tool_name == "finish"):
-            answer = "" if scaffold_complete else arguments.get("answer")
+        if tool_name == "finish":
+            answer = arguments.get("answer")
             if not isinstance(answer, str):
                 active.result = self._malformed_result(
                     active,
@@ -1146,7 +1116,7 @@ class EpisodeRuntime:
             return None
 
         retrieval_arguments = {"search": "query", "get_document": DOCUMENT_ID_ARGUMENT}
-        if self.scaffold is None and any(
+        if any(
             call.name not in retrieval_arguments
             or not isinstance(call.arguments.get(retrieval_arguments[call.name]), str)
             for call in calls
@@ -1245,7 +1215,7 @@ class EpisodeRuntime:
             result_ids = self._render_tool_results(active, result_messages)
             available = self._token_context_limit() - len(active.token_ledger)
             result_budget = available
-            if self.scaffold is not None or len(result_ids) > available:
+            if len(result_ids) > available:
                 result_budget -= max(
                     len(self.token_renderer.header("summary")) + self.max_summary_tokens,
                     len(self.token_renderer.header("forced_answer")) + getattr(self.model, "max_new_tokens", 1024),
@@ -1279,15 +1249,6 @@ class EpisodeRuntime:
         active.interval_round_count += 1
 
     def _execute_pending_tool_actions(self, actions: list[_PendingToolRound]) -> None:
-        if self.scaffold is not None:
-            for action in actions:
-                call, = action.calls
-                output = self.scaffold.execute(call.name, call.arguments,
-                                               query_id=action.active.state.query_id)
-                counts = action.active.tool_call_counts
-                counts[call.name] = counts.get(call.name, 0) + 1
-                self._apply_tool_results(action, [output])
-            return
         requests = [self._retrieval_request(action) for action in actions]
         self._commit_retrieval(actions, self._fetch_tools(requests, time.monotonic()))
 
@@ -1415,9 +1376,6 @@ class EpisodeRuntime:
 
         (call,), normalized_output, assistant_message = parsed_action
         tool_name, arguments = call.name, call.arguments
-        if self.scaffold is not None:
-            if self.scaffold.is_complete(tool_name, query_id=query_id, forced=True):
-                tool_name, arguments = "finish", {"answer": ""}
         if tool_name != "finish":
             active.result = self._malformed_result(
                 active,
@@ -1493,13 +1451,10 @@ class EpisodeRuntime:
             active.state,
             max_summary_tokens=self.max_summary_tokens,
         )
-        if self.scaffold is not None:
-            prompt = ConversationPrompt([*active.state.messages,
-                Message(role="user", content=self.scaffold.summary_control)], generation_kind="summary")
         if self._uses_native_tools:
             prompt = ConversationPrompt(
                 prompt.messages,
-                tools=self.scaffold.tools if self.scaffold is not None else ACTION_TOOLS,
+                tools=ACTION_TOOLS,
                 tool_choice="none",
                 parallel_tool_calls=False,
                 generation_kind="summary",
@@ -1617,10 +1572,9 @@ class EpisodeRuntime:
             active.result = self._penalized_result(active, status="empty_summary")
             return
         state.latest_summary = summary_extraction.summary
-        state.messages = (self._initial_messages(state.user_prompt) + [
-            Message(role="user", content=format_compacted_summary(summary_extraction.summary))]
-            if self.scaffold is not None else build_compacted_messages(
-                state.user_prompt, summary_extraction.summary, native_tools=self._uses_native_tools))
+        state.messages = build_compacted_messages(
+            state.user_prompt, summary_extraction.summary, native_tools=self._uses_native_tools
+        )
         active.token_usage.retired_round_count += retired_count
         active.summary_turns.append(summary_turn_id)
         self._initialize_ledger(active)
@@ -1703,7 +1657,7 @@ class EpisodeRuntime:
         durations = []
         completed_batches = 0
         peak_inflight = 0
-        overlap = getattr(self.model, "overlap_retrieval", False) and self.scaffold is None
+        overlap = getattr(self.model, "overlap_retrieval", False)
         pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="retrieval") if overlap else None
         pending = {}
         waiting = 0

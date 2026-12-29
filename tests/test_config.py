@@ -13,6 +13,17 @@ from self_summarization_agent.config import (
 )
 
 
+@pytest.mark.parametrize("name", ["terminal-bench", "swe-dev"])
+@pytest.mark.parametrize(
+    ("loader", "path"),
+    [(load_run_config, "configs/run/default.yaml"), (load_train_config, "configs/train/default.yaml")],
+)
+def test_only_browsecomp_is_supported(loader, path, name) -> None:
+    assert loader(path).benchmark.name == "browsecomp"
+    with pytest.raises(ValueError, match="benchmark.name must be browsecomp"):
+        loader(path, {"benchmark.name": name})
+
+
 def test_segment_gae_ppo_matches_native_grpo_preset() -> None:
     baseline = load_train_config("configs/train/default.yaml")
     gae = load_train_config("configs/train/compact_separate_gae_ppo.yaml")

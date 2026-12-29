@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "self-summarization-agent"
 version = "0.1.0"
-description = "Token-preserving self-summarization runtime for research and terminal benchmarks"
+description = "Token-preserving self-summarization runtime for BrowseComp-Plus"
 readme = "README.md"
 requires-python = ">=3.12,<3.13"
 dependencies = [
@@ -30,7 +30,6 @@ dependencies = [
   "tensordict>=0.10",
   "flash-linear-attention[cuda]",
   "causal-conv1d",
-  "harbor==0.1.44"
 ]
 
 
@@ -51,7 +50,7 @@ package-dir = {"" = "src"}
 where = ["src"]
 
 [tool.setuptools.package-data]
-self_summarization_agent = ["chat_templates/*.jinja", "benchmarks/terminal_bench/resources/*"]
+self_summarization_agent = ["chat_templates/*.jinja"]
 
 [[tool.uv.index]]
 name = "pytorch-cu128"

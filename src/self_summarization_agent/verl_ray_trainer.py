@@ -1,7 +1,5 @@
 from __future__ import annotations
 
-import json
-
 from dataclasses import dataclass, field
 import math
 import shutil
@@ -464,8 +462,6 @@ def build_verl_fsdp_worker_config(model_config: ModelConfig, training_config: Tr
     mini_batch_size = training_config.minibatch_size or training_config.group_size
     micro_batch_size = fsdp_config.ppo_micro_batch_size_per_gpu or training_config.gradient_accumulation_microbatch_size
     save_contents = ["hf_model"] if fsdp_config.save_hf_model else ["model"]
-    if training_config.persist_actor_optimizer:
-        save_contents = list(dict.fromkeys([*save_contents, "model", "optimizer", "extra"]))
     return {
         # A separate critic supplies fixed advantages to a policy-only actor.
         "reuse_interval_boundaries": fsdp_config.reuse_interval_boundaries,
@@ -531,7 +527,7 @@ def build_verl_fsdp_worker_config(model_config: ModelConfig, training_config: Tr
             "checkpoint": {
                 "_target_": "verl.trainer.config.CheckpointConfig",
                 "save_contents": save_contents,
-                "load_contents": ["model", "optimizer", "extra"] if training_config.persist_actor_optimizer else ["model"],
+                "load_contents": ["model"],
                 "async_save": False,
             },
         },
@@ -703,13 +699,6 @@ class VerlFSDPWorkerGroup:
             name_prefix=f"{training_config.verl.namespace}-actor",
         )
         self.worker_group.init_model()
-        if training_config.persist_actor_optimizer:
-            marker = Path(model_config.model_path) / "swe_actor_optimizer.json"
-            if marker.exists():
-                state = json.loads(marker.read_text())
-                if state != {"version": 1, "reward_profile": "binary_zero_one", "world_size": world_size}:
-                    raise ValueError("Incompatible SWE actor optimizer topology/profile")
-                self.worker_group.load_checkpoint(model_config.model_path)
 
     @property
     def alignment_step(self) -> int:
@@ -775,9 +764,6 @@ class VerlFSDPWorkerGroup:
 
     def save_checkpoint(self, path: str) -> None:
         self.worker_group.save_checkpoint(path, None, 0, None)
-        if self.training_config.persist_actor_optimizer:
-            (Path(path) / "swe_actor_optimizer.json").write_text(json.dumps(dict(
-                version=1, reward_profile="binary_zero_one", world_size=self._world_size)))
 
 
 def _promote_huggingface_checkpoint(output_path: Path) -> None:

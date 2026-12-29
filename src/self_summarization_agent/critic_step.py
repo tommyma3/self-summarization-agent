@@ -107,11 +107,6 @@ def run(config, checkpoint, rollouts, output, output_id, progress=None):
     checkpoint, output = Path(checkpoint), Path(output)
     started = time.monotonic()
     rollout_rows = _load_rollout_rows(rollouts)
-    if config.benchmark.name == "swe-dev":
-        from .benchmarks.swe_dev.selection import select_training_rows
-        rollout_rows, selection_report = select_training_rows(rollout_rows, config)
-        if not selection_report["selected_groups"]:
-            raise ValueError("No complete eligible SWE task groups; no critic update")
     samples = samples_from_rollout_rows(rollout_rows, expected_checkpoint_id=checkpoint.name, reward_profile=config.training.value.reward_profile,
                                        retain_critic_only_states=True)
     validate_samples(samples, config.training.max_sequence_length, config.training.value.reward_profile)

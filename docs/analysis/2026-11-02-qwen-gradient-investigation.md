@@ -106,7 +106,7 @@ and `AGENTS.md` are unchanged by this investigation.
 ## Reproduce
 
 ```bash
-uv run --locked --no-sync --extra terminal-bench pytest -q tests/test_qwen_interval_attention.py
+uv run --locked --no-sync pytest -q tests/test_qwen_interval_attention.py
 
 uv run --locked --no-sync python scripts/diagnose_qwen_interval_gradients.py \
   --output artifacts/qwen-gradient/default.json
@@ -119,14 +119,11 @@ Recorded environment: PyTorch `2.10.0+cu128`, CUDA `12.8`, NVIDIA A100-SXM4-80GB
 The reports preserve numerical measurements rather than redefining an acceptance
 tolerance from this particular machine.
 
-The combined validation run passed **117 tests with four skips**, including this
-GPU suite, the two-GPU replicated-head worker, shared value training, TITO
-integrity, Terminal-Bench behavior, and all four SWE fixture update/resume
-profiles with compaction. Its command was:
+Run the GPU suite together with the replicated-head worker, shared value
+training, and token integrity tests using the following command.
 
 ```bash
-uv run --locked --no-sync --extra terminal-bench pytest -q \
+uv run --locked --no-sync pytest -q \
   tests/test_qwen_interval_attention.py tests/test_value_worker_distributed.py \
-  tests/test_value_training_integration.py tests/test_tito.py \
-  tests/test_terminal_bench.py tests/test_swe_dev_training.py
+  tests/test_value_training_integration.py tests/test_tito.py
 ```

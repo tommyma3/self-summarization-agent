@@ -32,47 +32,11 @@ class ExperimentConfig:
 class BenchmarkConfig:
     name: str = "browsecomp"
     reward_profile: str = BINARY_REWARD
-    train_manifest_path: str | None = None
-    eval_manifest_path: str | None = None
-    dataset: str = "terminal-bench@2.0"
-    task_paths: list[str] = field(default_factory=list)
-    train_task_paths: list[str] = field(default_factory=list)
-    task_names: list[str] = field(default_factory=list)
-    dataset_revision: str | None = None
-    environment: str = "docker"
-    image_profile: str = "text-only"
-    vision_model_path: str | None = None
-    vision_device: str = "cpu"
-    vision_max_tokens: int = 2048
-    max_output_chars: int = 30000
-    agent_timeout_seconds: float | None = None
-    allow_benchmark_training: bool = False
-    prepared_task_root: str | None = None
 
     def __post_init__(self) -> None:
-        if self.name not in {"browsecomp", "terminal-bench", "swe-dev"}:
-            raise ValueError("benchmark.name must be browsecomp, terminal-bench or swe-dev")
+        if self.name != "browsecomp":
+            raise ValueError("benchmark.name must be browsecomp")
         reward_bounds(self.reward_profile)
-        if self.environment == "local-tmux" and (self.name, self.dataset) != ("swe-dev", "compactionrl-swe-dev"):
-            raise ValueError("local-tmux requires the SWE-Dev CompactionRL reference dataset")
-        if self.name == "swe-dev":
-            if self.dataset == "compactionrl-swe-dev":
-                if not self.train_manifest_path or not self.prepared_task_root or self.environment not in {"docker", "local-tmux"}:
-                    raise ValueError("CompactionRL requires its train ID manifest, prepared_task_root and a Docker or local-tmux environment")
-                if self.eval_manifest_path:
-                    raise ValueError("CompactionRL training IDs have no eval split; use a separate eval config")
-            elif not self.train_manifest_path or not self.eval_manifest_path or not self.dataset_revision:
-                raise ValueError("SWE-Dev requires train/eval manifests and dataset_revision")
-            if self.task_paths or self.train_task_paths or self.task_names or self.allow_benchmark_training:
-                raise ValueError("SWE task selection uses explicit manifests only")
-            if self.image_profile != "text-only" or self.environment not in {"docker", "local-fixture", "local-tmux"}:
-                raise ValueError("SWE supports text-only Docker or deterministic local fixtures")
-        if self.image_profile not in {"text-only", "local-vision"}:
-            raise ValueError("benchmark.image_profile must be text-only or local-vision")
-        if self.image_profile == "local-vision" and not self.vision_model_path:
-            raise ValueError("local-vision requires benchmark.vision_model_path")
-        if self.max_output_chars < 1 or self.vision_max_tokens < 1:
-            raise ValueError("Benchmark output limits must be positive")
 
 
 @dataclass(slots=True)
@@ -539,8 +503,6 @@ class TrainingConfig:
     # Keep this outside value: historical target files fingerprint that dataclass.
     value_pretraining: ValuePretrainingConfig = field(default_factory=ValuePretrainingConfig)
     verl: VerlRayConfig = field(default_factory=VerlRayConfig)
-    # SWE-Dev resumes actor optimizer state across rollout iterations.
-    persist_actor_optimizer: bool = field(default=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.backend != "verl_ray":
@@ -605,30 +567,21 @@ class TrainConfig:
 
     def __post_init__(self):
         if self.rollout.browsecomp_native_tools and (
-            self.benchmark.name != "browsecomp"
-            or self.rollout.backend not in OFFLINE_VLLM_BACKENDS
+            self.rollout.backend not in OFFLINE_VLLM_BACKENDS
             or not self.rollout.require_exact_token_ids
         ):
             raise ValueError("rollout.browsecomp_native_tools requires BrowseComp and exact offline vLLM collection")
         if self.training.advantage_estimator == "hierarchical_gae_value" and not self.rollout.require_exact_token_ids:
             raise ValueError("Hierarchical GAE requires exact collection IDs")
-        if self.training.advantage_estimator == "token_mc_value" and (
-            self.benchmark.name != "browsecomp" or not self.rollout.require_exact_token_ids
-        ):
+        if self.training.advantage_estimator == "token_mc_value" and not self.rollout.require_exact_token_ids:
             raise ValueError("Token MC requires BrowseComp and exact collection IDs")
         if self.training.value.reward_profile != self.benchmark.reward_profile:
             raise ValueError("Benchmark and value reward profiles disagree")
         if self.benchmark.reward_profile == VOLUNTARY_STOPPING:
-            if self.benchmark.name != "browsecomp" or self.training.advantage_estimator == "token_mc_value":
+            if self.training.advantage_estimator == "token_mc_value":
                 raise ValueError("voluntary_stopping supports BrowseComp GRPO and interval value training")
             if self.runtime.max_compactions is None or not self.runtime.force_answer_at_compaction_limit:
                 raise ValueError("voluntary_stopping requires runtime.max_compactions and runtime.force_answer_at_compaction_limit")
-        self.training.persist_actor_optimizer = self.benchmark.name == "swe-dev"
-        if self.benchmark.name == "swe-dev":
-            if not self.training.train_compaction_tokens or not self.rollout.require_exact_token_ids:
-                raise ValueError("SWE requires exact IDs and trainable summary tokens")
-            if self.training.value_pretraining.enabled:
-                raise ValueError("Value pretraining currently supports BrowseComp only")
 
 
 def _parse_override_value(raw_value: str) -> Any:
@@ -752,8 +705,6 @@ def load_train_config(path: str | Path, overrides: dict[str, Any] | None = None)
     if overrides:
         raw = apply_overrides(raw, overrides)
     training = _load_training_config(raw)
-    if training.value_pretraining.enabled and raw.get("benchmark", {}).get("name", "browsecomp") != "browsecomp":
-        raise ValueError("Value pretraining currently supports BrowseComp only")
     runtime = RuntimeConfig(**_require_section(raw, "runtime"))
     rollout = RolloutConfig(**_require_section(raw, "rollout"))
     _validate_exact_token_sequence_ceiling(training, rollout, runtime)
@@ -773,10 +724,7 @@ def load_train_config(path: str | Path, overrides: dict[str, Any] | None = None)
 
 
 def config_to_dict(config: RunConfig | TrainConfig) -> dict[str, Any]:
-    raw = asdict(config)
-    if isinstance(config, TrainConfig):
-        raw["training"].pop("persist_actor_optimizer")
-    return raw
+    return asdict(config)
 
 
 def _voluntary_stopping_eval(config: TrainConfig, split: str) -> bool:

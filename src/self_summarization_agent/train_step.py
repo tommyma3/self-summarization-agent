@@ -177,9 +177,6 @@ def run_train_step(
     checkpoint = Path(checkpoint_path).resolve()
     migrate_compaction_value_head_sidecar(checkpoint)
     checkpoint_id = checkpoint_id_from_path(checkpoint)
-    if config.benchmark.name == "swe-dev":
-        from .benchmarks.swe_dev.checkpoint import validate_checkpoint
-        validate_checkpoint(checkpoint, config)
     if (
         config.training.value.shared
         and checkpoint_id.startswith("iteration-")
@@ -195,13 +192,6 @@ def run_train_step(
     if config.training.value.separate:
         validate_resume_checkpoint(checkpoint)
     rows = _load_rollout_rows(rollout_path)
-    if config.benchmark.name == "swe-dev":
-        from .collection_contract import validate_artifact_lineage
-        from .benchmarks.swe_dev.selection import select_training_rows
-        validate_artifact_lineage([Path(rollout_path)], config=config, checkpoint=checkpoint)
-        rows, selection_report = select_training_rows(rows, config)
-        if not selection_report["selected_groups"]:
-            raise ValueError("No complete eligible SWE task groups; no training update")
     samples = samples_from_rollout_rows(
         rows,
         reward_profile=config.benchmark.reward_profile,
@@ -210,8 +200,6 @@ def run_train_step(
         retain_critic_only_states=config.training.value.enabled,
     )
     grouped_samples = group_samples_by_query(samples)
-    if config.benchmark.name == "swe-dev" and not samples:
-        raise ValueError("Empty selected SWE batch; refusing to publish a training checkpoint")
     if config.training.value.enabled and not samples:
         raise ValueError("No eligible rollout states for value training")
     diagnostics = _sample_diagnostics(samples)
@@ -326,15 +314,6 @@ def run_train_step(
         metrics.extra_metrics.update(correction_metrics)
     else:
         metrics = trainer.step(grouped_samples)
-    if config.benchmark.name == "swe-dev":
-        reward_groups = {}
-        for sample in samples:
-            reward_groups.setdefault(sample.query_id, {})[sample.rollout_id] = sample.reward
-        zero_groups = sum(len(set(group.values())) == 1 for group in reward_groups.values())
-        metrics.extra_metrics.update({"swe/selection": selection_report,
-            "swe/reward_profile": config.benchmark.reward_profile,
-            "swe/grpo_zero_variance_groups": zero_groups,
-            "swe/grpo_effective_groups": len(reward_groups) - zero_groups})
     _write_training_progress(progress, "update_complete", sample_count=metrics.sample_count)
     print(
         f"[train_step] Done: sample_count={metrics.sample_count}, mean_reward={metrics.mean_reward:.4f}, "
@@ -363,12 +342,9 @@ def run_train_step(
                 "critic_identity": critic_manifest["identity"],
                 **({"method": critic_manifest["method"], "advantages_digest": digest(
                     json.loads((output_checkpoint / ADVANTAGES).read_text()))} if pair_version == 2 else {}),
-                "actor_optimizer": "persistent" if config.training.persist_actor_optimizer else "reset_each_iteration", "critic_optimizer": "persistent"})
+                "actor_optimizer": "reset_each_iteration", "critic_optimizer": "persistent"})
             if not separate_checkpoint_complete(output_checkpoint, expected_id=logical_id):
                 raise ValueError("Refusing to publish incomplete actor/critic pair")
-        if config.benchmark.name == "swe-dev":
-            from .benchmarks.swe_dev.checkpoint import save_contract
-            save_contract(output_checkpoint, config)
         mark_checkpoint_complete(output_checkpoint)
         _write_training_progress(progress, "checkpoint_complete", output_checkpoint=str(output_checkpoint))
         print(f"[train_step] Checkpoint complete: {output_checkpoint}", flush=True)
