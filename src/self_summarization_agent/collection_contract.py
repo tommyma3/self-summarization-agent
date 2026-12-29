@@ -58,11 +58,12 @@ def collection_profile_id(config: Any, checkpoint: Path, *, existing_id: str | N
                     thinking=config.model.enable_thinking, backend=config.rollout.backend,
                     checkpoint=str(checkpoint), tokenizer_files={})
     if getattr(getattr(config, "benchmark", None), "name", None) == "swe_smith":
-        from self_summarization_agent.swe_smith import ENV_OPTIONS, RECAP_REVISION, SweSmithBackend
+        from self_summarization_agent.swe_smith import ENV_OPTIONS, RECAP_REVISION, SweSmithBackend, summary_regex
         backend = SweSmithBackend.from_config(config)
         identity["swe_smith"] = {
             "revision": RECAP_REVISION, "environment": ENV_OPTIONS, "vllm": version("vllm"),
             "system": backend.system, "tools": backend.tools,
+            "summary_regex": summary_regex(config.model.enable_thinking),
             "tasks": sha256(Path(config.dataset.swe_smith_path).read_bytes()).hexdigest(),
         }
         if config.benchmark.sandbox_backend != "e2b":

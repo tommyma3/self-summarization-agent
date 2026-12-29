@@ -110,6 +110,13 @@ new interval with the same instructions, original issue, and wrapped summary.
 It carries over no raw tool rounds. At the next threshold after three summaries
 the runtime stops and grades the current patch.
 
+SWE-Smith constrains vLLM to generate a single `<summary>...</summary>` block
+so it cannot continue with tool calls after the closing tag. The decoder allows
+literal `<` in the body before a space, a digit, or `=` for comparisons.
+The runtime still accepts plain-text summaries. The collection profile includes
+the decoding rule, so finish any pending iteration with the version that
+collected its rollouts before switching versions.
+
 The verifier applies the patch in a fresh sandbox and runs the failing tests
 plus regression tests in the same files. A successful run earns 1 and a failed
 run earns 0. The score applies to every interval in that sample. Malformed
@@ -118,6 +125,10 @@ The training mask excludes the failed generation. Infrastructure exceptions
 abort collection so the run can resume from completed rows.
 
 The raw artifact stores the submitted patch and test counts under `verification`.
+For rollout accuracy, average `verification.resolved` over all attempts,
+including malformed and overlong attempts. The trainer's `mean_reward`
+averages intervals, so a rollout that compacted can contribute multiple times
+to that diagnostic.
 The judging phase converts this result into training rewards on CPU. No retrieval
 worker or language-model judge is needed. Use a new run root when changing task
 files, prompts or compaction settings.

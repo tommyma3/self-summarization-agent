@@ -66,8 +66,9 @@ training:
     fsdp:
       sparse_policy_head: true
       zero_advantage_forward_only: true
-      ppo_max_token_len_per_gpu: 49152
-      log_prob_max_token_len_per_gpu: 49152
+      # Four sequence-parallel ranks share a 65,536-token microbatch.
+      ppo_max_token_len_per_gpu: 16384
+      log_prob_max_token_len_per_gpu: 16384
       use_dynamic_bsz: true
       use_torch_compile: false
       ulysses_sequence_parallel_size: 4

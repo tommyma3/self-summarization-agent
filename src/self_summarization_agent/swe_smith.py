@@ -18,6 +18,14 @@ ENV_OPTIONS = dict(
 )
 
 
+def summary_regex(enable_thinking: bool) -> str:
+    # A lazy wildcard still allows decoding through </summary> toward a
+    # later close. Constrain SWE generation to the requested block, allowing
+    # comparisons such as x < y and x<=2 without opening a tool call.
+    thinking = r"[^<]*</think>\s*" if enable_thinking else ""
+    return thinking + r"(?:<analysis>[^<]*</analysis>\s*)?<summary>(?:[^<]|<[= 0-9])+</summary>\s*"
+
+
 @dataclass
 class SweSmithBackend:
     system: str
@@ -102,7 +110,8 @@ class SweSmithRuntime(EpisodeRuntime):
         request = super()._token_input(active, prompt)
         if prompt.generation_kind == "summary":
             room = self._token_context_limit() - len(request.prompt_token_ids)
-            return replace(request, max_new_tokens=min(room, self.max_summary_tokens))
+            return replace(request, max_new_tokens=min(room, self.max_summary_tokens),
+                           response_regex=summary_regex(self.token_renderer.enable_thinking))
         return request
 
     def _valid_tool_round(self, calls):

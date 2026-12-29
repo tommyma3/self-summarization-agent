@@ -1,4 +1,5 @@
 import json
+import re
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -12,7 +13,7 @@ from self_summarization_agent.judge_step import judge_rollouts
 from self_summarization_agent.launcher_utils import build_runtime
 from self_summarization_agent.prompts import format_compacted_summary
 from self_summarization_agent.rollout_collection import collect_rollouts
-from self_summarization_agent.swe_smith import SweSmithBackend
+from self_summarization_agent.swe_smith import SweSmithBackend, summary_regex
 from self_summarization_agent.trajectory import extract_training_samples
 from test_tito import TokenModel, SUMMARY
 
@@ -37,6 +38,9 @@ def config(tmp_path):
 def test_preset_and_dataset(config):
     assert config.runtime.context_threshold_tokens == 32768
     assert config.runtime.max_context_tokens == config.rollout.max_model_len == config.training.max_sequence_length == 65536
+    fsdp = config.training.verl.fsdp
+    for budget in (fsdp.ppo_max_token_len_per_gpu, fsdp.log_prob_max_token_len_per_gpu):
+        assert budget * fsdp.ulysses_sequence_parallel_size == config.training.max_sequence_length
     assert config.runtime.max_summary_tokens == 8192 and config.runtime.max_compactions == 3
     assert not config.judge.enabled and not config.retrieval.persistent_worker
     example, = load_query_examples("", config.dataset, require_answers=True, seed=0)
@@ -119,6 +123,31 @@ def test_group_samples_have_independent_sandboxes_and_exact_ids(config, backend)
         assert 999999 in last["full_token_ids"]
 
 
+@pytest.mark.parametrize("thinking", [False, True])
+def test_summary_decoding_ends_at_first_close_and_excludes_actions(thinking):
+    prefix = "reasoning</think>\n" if thinking else ""
+    pattern = re.compile(summary_regex(thinking))
+    block = "<summary>Test x < 2 and y<=3.</summary>"
+    call = BASH.removeprefix("</think>").removesuffix("<|im_end|>")
+    for valid in (block, "<analysis>notes</analysis>\n" + block):
+        assert pattern.fullmatch(prefix + valid)
+    for invalid in (block + call + block, "Let me test this.\n" + call,
+                    "<summary>" + call + "</summary>", block + block,
+                    "Next: <function=bash>pwd</function>"):
+        assert not pattern.fullmatch(prefix + invalid)
+
+
+def test_plain_summary_still_compacts_when_supplied_by_backend(config, backend):
+    adapter, _ = backend
+    config.runtime.context_threshold_tokens = 1
+    plain = "</think>Checked a.py. Run tests.<|im_end|>"
+    model = TokenModel([EDIT, plain, FINISH], native=True)
+    result = build_runtime(model, adapter, config.runtime).run("task", "issue")
+    first, second = result.trajectory_records
+    assert first["completion"].endswith(plain)
+    assert second["messages"][2]["content"] == format_compacted_summary("Checked a.py. Run tests.")
+
+
 @pytest.mark.parametrize("summary", [SUMMARY, "</think><summary>missing end<|im_end|>"])
 def test_verified_patch_reward_survives_compaction_and_format_errors(tmp_path, config, backend, summary):
     adapter, envs = backend
@@ -127,6 +156,8 @@ def test_verified_patch_reward_survives_compaction_and_format_errors(tmp_path, c
     raw = collect_rollouts(config, checkpoint_path=tmp_path, output_path=tmp_path / "raw.jsonl", generator=model)
     assert len(envs) == 1 and envs[0].closed
     assert model.requests[1].max_new_tokens == 8192
+    assert model.requests[1].response_regex == summary_regex(model.enable_thinking)
+    assert model.requests[0].response_regex is None
     assert "secret_test" not in raw.read_text() and "turn_rewards" not in json.loads(raw.read_text())
     judged = judge_rollouts(config, rollout_path=raw, output_path=tmp_path / "judged.jsonl")
     row = json.loads(judged.read_text())
