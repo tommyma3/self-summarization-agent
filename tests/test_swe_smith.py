@@ -313,11 +313,8 @@ def test_streaming_rejects_duplicate_completion(config, backend):
     assert envs[0].closed and not envs[0].calls
 
 
-def test_recap_environment_with_stubbed_e2b(config, monkeypatch):
-    # Optional integration test exercises upstream task reset, editor and grading
-    # without credentials, remote sandboxes or a model checkpoint.
-    module = pytest.importorskip("agent_system.envs.swe_agent.e2b_episode")
-    sandbox = SimpleNamespace(
+def _stub_sandbox():
+    return SimpleNamespace(
         episode_id="id", create_duration_seconds=0,
         edit=AsyncMock(return_value=dict(output="edited", error=False)),
         capture_patch=AsyncMock(return_value={"patch": "diff"}),
@@ -325,6 +322,13 @@ def test_recap_environment_with_stubbed_e2b(config, monkeypatch):
                                               output="private_test", timed_out=False, duration_seconds=1)),
         close=AsyncMock(),
     )
+
+
+def test_recap_environment_with_stubbed_e2b(config, monkeypatch):
+    # Optional integration test exercises upstream task reset, editor and grading
+    # without credentials, remote sandboxes or a model checkpoint.
+    module = pytest.importorskip("agent_system.envs.swe_agent.e2b_episode")
+    sandbox = _stub_sandbox()
     monkeypatch.setattr(module.E2BEpisode, "create", AsyncMock(return_value=sandbox))
     model = TokenModel([EDIT.removeprefix("</think>"), FINISH.removeprefix("</think>")], native=True)
     model.enable_thinking = False
@@ -333,6 +337,72 @@ def test_recap_environment_with_stubbed_e2b(config, monkeypatch):
     assert result.verification["resolved"]
     assert sandbox.evaluate.await_args.args[0]["FAIL_TO_PASS"] == TASK["FAIL_TO_PASS"]
     assert "private_test" not in str(result.trajectory_records)
+    sandbox.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("backend_name", ["e2b", "remote_docker_runc"])
+def test_oversized_patch_only_fails_its_own_rollout(config, monkeypatch, backend_name):
+    module = pytest.importorskip("agent_system.envs.swe_agent.e2b_episode")
+    config.benchmark.sandbox_backend = backend_name
+    config.runtime.context_threshold_tokens = 1
+    good, large = _stub_sandbox(), _stub_sandbox()
+    large.capture_patch.side_effect = module.SweAgentServiceError("patch_too_large", "too large", retryable=False)
+    monkeypatch.setattr(module.E2BEpisode, "create", AsyncMock(side_effect=[good, large]))
+    # StreamingModel finishes the second submission while the first is pending.
+    model = StreamingModel([FINISH, EDIT, SUMMARY, FINISH])
+    runtime = build_runtime(model, SweSmithBackend.from_config(config), config.runtime)
+    solved, failed = runtime.run_many([(TASK["instance_id"], TASK["problem_statement"])] * 2)
+    assert solved.turn_rewards == {"trajectory-1": 1.0}
+    assert failed.turn_rewards == {"trajectory-1": 0.0, "trajectory-2": 0.0}
+    assert failed.verification["resolved"] is False
+    assert failed.verification["failure_reason"] == "patch_too_large"
+    assert failed.verification["patch"] == ""
+    first, last = failed.trajectory_records
+    assert first["completion"].endswith(SUMMARY) and last["completion"].endswith(FINISH)
+    assert model.aborted == 0
+    large.evaluate.assert_not_awaited()
+    for sandbox in (good, large):
+        sandbox.close.assert_awaited_once()
+
+
+@pytest.mark.parametrize("limit", ["max_turns", "malformed_summary"])
+def test_oversized_patch_preserves_termination_and_last_event(config, monkeypatch, limit):
+    module = pytest.importorskip("agent_system.envs.swe_agent.e2b_episode")
+    from self_summarization_agent.swe_smith import ENV_OPTIONS
+
+    sandbox = _stub_sandbox()
+    sandbox.capture_patch.side_effect = module.SweAgentServiceError("patch_too_large", "too large", retryable=False)
+    monkeypatch.setattr(module.E2BEpisode, "create", AsyncMock(return_value=sandbox))
+    outputs = [EDIT]
+    if limit == "max_turns":
+        monkeypatch.setitem(ENV_OPTIONS, "max_turns", 1)
+    else:
+        config.runtime.context_threshold_tokens = 1
+        outputs.append("</think><summary>missing end<|im_end|>")
+    runtime = build_runtime(TokenModel(outputs, native=True), SweSmithBackend.from_config(config), config.runtime)
+    result = runtime.run(TASK["instance_id"], TASK["problem_statement"])
+    assert result.turn_rewards == {"trajectory-1": 0.0}
+    assert result.verification["failure_reason"] == "patch_too_large"
+    record, = result.trajectory_records
+    if limit == "max_turns":
+        assert result.status == "overlong"
+        observation = record["messages"][-1]
+        assert observation["role"] == "tool" and observation["content"] == "edited"
+        assert observation["tool_call_id"] == result.turn_records[0]["tool_call_id"]
+    else:
+        assert result.status == "malformed_tool_call"
+        assert record["completion"].endswith(outputs[-1])
+    sandbox.close.assert_awaited_once()
+
+
+def test_other_recap_errors_still_abort_collection(config, monkeypatch):
+    module = pytest.importorskip("agent_system.envs.swe_agent.e2b_episode")
+    sandbox = _stub_sandbox()
+    sandbox.capture_patch.side_effect = module.SweAgentServiceError("git_error", "git failed", retryable=False)
+    monkeypatch.setattr(module.E2BEpisode, "create", AsyncMock(return_value=sandbox))
+    runtime = build_runtime(StreamingModel([FINISH]), SweSmithBackend.from_config(config), config.runtime)
+    with pytest.raises(module.SweAgentServiceError, match="git failed"):
+        runtime.run(TASK["instance_id"], TASK["problem_statement"])
     sandbox.close.assert_awaited_once()
 
 

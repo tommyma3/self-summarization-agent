@@ -179,8 +179,10 @@ The verifier applies the patch in a fresh sandbox and runs the failing tests
 plus regression tests in the same files. A successful run earns 1 and a failed
 run earns 0. The score applies to every interval in that sample. Malformed
 actions or summaries terminate the rollout and still trigger verification.
-The training mask excludes the failed generation. Infrastructure exceptions
-abort collection so the run can resume from completed rows.
+The training mask excludes the failed generation. If patch capture exceeds
+RECAP's size limit, only that rollout scores 0. Its verification records
+`failure_reason="patch_too_large"`, an empty patch and zero tests run.
+Infrastructure exceptions abort collection so the run can resume from completed rows.
 
 The raw artifact stores the submitted patch and test counts under `verification`.
 For rollout accuracy, average `verification.resolved` over all attempts,

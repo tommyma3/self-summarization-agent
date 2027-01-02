@@ -38,14 +38,14 @@ class SweSmithBackend:
     @classmethod
     def from_config(cls, config):
         try:
-            from agent_system.envs.swe_agent.env import SweAgentEnv
             from agent_system.envs.swe_agent.prompts import (
                 TASK_INSTRUCTIONS, ToolCallError, parse_tool_action, tool_schemas,
             )
+            from self_summarization_agent.swe_smith_env import SweSmithEnv
         except ImportError as exc:
             raise ImportError("Set up the pinned RECAP environment as described in docs/swe_smith.md") from exc
 
-        env_type = SweAgentEnv
+        env_type = SweSmithEnv
         if config.benchmark.sandbox_backend != "e2b":
             from self_summarization_agent.remote_docker import RemoteDockerEnv
             runtime = "runc" if config.benchmark.sandbox_backend == "remote_docker_runc" else "runsc"
@@ -290,6 +290,8 @@ class SweSmithRuntime(EpisodeRuntime):
             "total_tests": stats["total_tests"], "timed_out": stats["timed_out"],
             "patch": info["patch"],
         }
+        if "failure_reason" in info:
+            result.verification["failure_reason"] = info["failure_reason"]
         result.turn_rewards = {
             turn: float(reward) for turn in trainable_turn_ids_from_records(result.trajectory_records)
         }

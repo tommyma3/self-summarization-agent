@@ -10,13 +10,14 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from agent_system.envs.swe_agent.e2b_episode import E2BEpisode
-from agent_system.envs.swe_agent.env import SweAgentEnv
 from agent_system.envs.swe_agent.tasks import (
     load_swe_smith_task, resolve_swe_smith_data_file,
 )
 
+from self_summarization_agent.swe_smith_env import SweSmithEnv
 
-class RemoteDockerEnv(SweAgentEnv):
+
+class RemoteDockerEnv(SweSmithEnv):
     """Use RECAP's tool dispatch, hidden Git baseline, patch capture and grader."""
 
     def __init__(self, *, runtime, **options):
